@@ -37,7 +37,7 @@ fi
 IDENTITY="${SYSTEMBAR_IDENTITY:-}"
 if [ -z "$IDENTITY" ]; then
     IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
-        | grep -m1 "Apple Development" | sed -E 's/.*"(.*)"/\1/')"
+        | grep -m1 "Apple Development" | sed -E 's/.*"(.*)"/\1/' || true)"
 fi
 if [ -z "$IDENTITY" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q "SystemBar Dev"; then
     IDENTITY="SystemBar Dev"

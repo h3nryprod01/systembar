@@ -47,6 +47,9 @@ enum MenuBarActivator {
             // would always resolve to the leftmost item, not the clicked one.
             // Scanned fresh by the panel just before this, so ids are current.
             guard let target = MenuBarScanner.scan().first(where: { $0.id == item.id }) else { return }
+            // Never click an item that is still parked off-screen.
+            let c = CGPoint(x: target.frame.midX, y: target.frame.midY)
+            guard NSScreen.screens.contains(where: { $0.frame.contains(c) }) else { return }
             postClick(at: target.frame)
         }
     }

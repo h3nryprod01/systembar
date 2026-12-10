@@ -78,7 +78,9 @@ final class ControlItemManager {
         divider.length = Self.expandedLength
         if isCollapsed {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                self?.applyCollapsed()
+                // Skip if the user already revealed within the first second.
+                guard let self, self.isCollapsed else { return }
+                self.applyCollapsed()
             }
         }
         hotkey.setEnabled(Preferences.shared.hotkeyEnabled)
@@ -111,16 +113,29 @@ final class ControlItemManager {
         // On a secondary display macOS blocks ⌘-drag, so the user can never
         // arrange the divider there and collapsing can't hide anything. Explain
         // that instead of silently doing nothing.
-        if !isCollapsed && isOnSecondaryDisplay {
-            showExternalDisplayHint()
-            return
+        if !isCollapsed && isOnSecondaryDisplay && !Preferences.shared.externalHintShown {
+            Preferences.shared.externalHintShown = true
+            guard showExternalDisplayHint() else { return }
         }
         // Otherwise collapse/expand directly — like Hidden Bar, we trust the
         // user's ⌘-drag arrangement and don't pre-scan to decide whether to act.
         // (When collapsed, items pushed off-screen report bogus positions, so a
         // "is anything to the left?" gate gives false negatives and wrongly
         // blocks the toggle.) The Setup Guide explains arranging the divider.
+        if !isCollapsed && chevronIsLeftOfDivider {
+            let a = NSAlert()
+            a.messageText = "The chevron is on the wrong side of the divider"
+            a.informativeText = "Collapsing would hide SystemBar's own button. ⌘-drag the chevron to the RIGHT of the diagonal divider first."
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+            return
+        }
         isCollapsed.toggle()
+    }
+
+    private var chevronIsLeftOfDivider: Bool {
+        guard let c = chevron.button?.window?.frame, let d = divider.button?.window?.frame else { return false }
+        return c.minX < d.minX
     }
 
     func collapse() { isCollapsed = true }
@@ -137,38 +152,38 @@ final class ControlItemManager {
 
     /// Shown when the user tries to collapse on an external display, where macOS
     /// blocks the ⌘-drag arranging that collapsing depends on.
-    private func showExternalDisplayHint() {
+    /// Returns true only when the user chose OK (go ahead and collapse).
+    private func showExternalDisplayHint() -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Collapsing isn't available on this display"
         alert.informativeText = """
         macOS only lets you ⌘-drag and arrange menu bar icons on your main \
-        display, so SystemBar can't hide icons on a secondary screen.
+        display, so arrange the divider there. Collapsing is mirrored here, but \
+        it may not hide anything if the divider is not placed yet.
 
-        Two ways around it:
-
-        • Use the Second Bar here — press \(GlobalHotkey.displayName) (or click the \
-        chevron) to see and click every icon. No arranging needed.
+        • Right-click the chevron → Show All Icons to see and click every icon \
+        without arranging.
 
         • Or make this screen your main display: System Settings → Displays, then \
-        drag the white menu bar onto this screen. Collapsing then works here too.
+        drag the white menu bar onto this screen.
+
+        This message is shown only once.
         """
-        alert.addButton(withTitle: "Open Second Bar")
+        alert.addButton(withTitle: "Show All Icons")
         alert.addButton(withTitle: "Open Display Settings")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "OK")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
-            if ScreenRecordingPermission.isGranted {
-                toggleSecondBar()
-            } else {
-                ScreenRecordingPermission.request()
-            }
+            toggleSecondBar()
+            return false
         case .alertSecondButtonReturn:
             if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
                 NSWorkspace.shared.open(url)
             }
+            return false
         default:
-            break
+            return true
         }
     }
 
@@ -181,8 +196,23 @@ final class ControlItemManager {
         guard seconds > 0, !isCollapsed else { return }
         rehideTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(seconds),
                                            repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.collapse() }
+            Task { @MainActor in
+                guard let self else { return }
+                // Collapsing moves items and would dismiss an open menu/popover.
+                if self.menuIsOpenOrHovered() { self.scheduleAutoRehide() } else { self.collapse() }
+            }
         }
+    }
+
+    /// True while a status-item menu/popover is open or the pointer sits in the
+    /// menu-bar strip (the user is still interacting).
+    private func menuIsOpenOrHovered() -> Bool {
+        let mouse = NSEvent.mouseLocation
+        if let s = NSScreen.screens.first(where: { $0.frame.contains(mouse) }),
+           mouse.y >= s.frame.maxY - max(s.safeAreaInsets.top, NSStatusBar.system.thickness) { return true }
+        let popUp = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.contains { ($0[kCGWindowLayer as String] as? Int) == popUp }
     }
 
     /// Open/close the floating Second Bar that lists every menu-bar item.
@@ -192,28 +222,24 @@ final class ControlItemManager {
         secondBar.toggle(anchor: chevron.button?.window?.screen)
     }
 
-    /// Menu action: open the Second Bar, requesting Screen Recording first if it
-    /// isn't granted yet (otherwise captured icons would be blank).
+    /// Menu action: open the Second Bar. Screen Recording is optional; without
+    /// it the panel shows placeholder glyphs instead of captured images.
     @objc private func openSecondBar() {
-        if ScreenRecordingPermission.isGranted {
-            toggleSecondBar()
-        } else {
-            ScreenRecordingPermission.request()
-        }
+        toggleSecondBar()
     }
 
     /// Reveal the real bar and keep it revealed; the Second Bar calls this before
     /// scanning so windowIDs are fresh and on screen. Switching to the
     /// un-collapsed state arms the auto-rehide timer to re-collapse later.
     func revealAndStay() {
-        if isCollapsed { isCollapsed = false } else { reveal() }
+        if isCollapsed { isCollapsed = false } else { reveal(); scheduleAutoRehide() }
     }
 
     /// Activate the real item a Second Bar proxy stands for. The bar is already
     /// revealed-and-staying (see revealAndStay), so we just click the icon at its
     /// current, freshly-scanned position.
     private func activate(_ item: MenuBarItem) {
-        MenuBarActivator.click(item, reveal: {})
+        MenuBarActivator.click(item, reveal: { [weak self] in self?.revealAndStay() })
     }
 
     // MARK: - Configuration

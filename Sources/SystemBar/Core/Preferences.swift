@@ -11,9 +11,16 @@ final class Preferences {
         static let hasLaunchedBefore = "SystemBar.hasLaunchedBefore"
         static let hotkeyEnabled = "SystemBar.hotkeyEnabled"
         static let autoRehideSeconds = "SystemBar.autoRehideSeconds"
+        static let externalHintShown = "SystemBar.externalHintShown"
     }
 
+    /// Evaluated once at startup so every reader sees the same answer.
+    let isFirstLaunch: Bool
+
     private init() {
+        let d = UserDefaults.standard
+        isFirstLaunch = !d.bool(forKey: Key.hasLaunchedBefore)
+        d.set(true, forKey: Key.hasLaunchedBefore)
         defaults.register(defaults: [
             // Auto-collapse on launch — keeping the bar tidy is the whole point.
             Key.startCollapsed: true,
@@ -40,12 +47,9 @@ final class Preferences {
         set { defaults.set(newValue, forKey: Key.autoRehideSeconds) }
     }
 
-    /// First-ever launch: don't surprise the user by hiding their icons before
-    /// they've had a chance to arrange them. After the first run, honour their
-    /// chosen collapse state.
-    var isFirstLaunch: Bool {
-        if defaults.bool(forKey: Key.hasLaunchedBefore) { return false }
-        defaults.set(true, forKey: Key.hasLaunchedBefore)
-        return true
+    /// The one-time "arranging icons" hint on a secondary display was shown.
+    var externalHintShown: Bool {
+        get { defaults.bool(forKey: Key.externalHintShown) }
+        set { defaults.set(newValue, forKey: Key.externalHintShown) }
     }
 }

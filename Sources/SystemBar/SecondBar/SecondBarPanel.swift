@@ -25,6 +25,7 @@ final class SecondBarPanel {
     /// Set as soon as a show starts (before the async image capture finishes) so
     /// rapid toggles can't spawn duplicate, untracked panels.
     private var isPresenting = false
+    private var showTask: Task<Void, Never>?
 
     var isVisible: Bool { panel != nil }
 
@@ -33,7 +34,7 @@ final class SecondBarPanel {
             hide()
         } else {
             isPresenting = true
-            Task { await show(anchor: screen) }
+            showTask = Task { await show(anchor: screen) }
         }
     }
 
@@ -51,8 +52,10 @@ final class SecondBarPanel {
         // bar re-collapses later via the owner's auto-rehide timer.
         revealAndStay()
         try? await Task.sleep(nanoseconds: 200_000_000)
+        guard !Task.isCancelled, isPresenting else { return }
         let items = MenuBarScanner.scan(on: screen)
         let images = await MenuBarItemCapture.captureImages(for: items)
+        guard !Task.isCancelled, isPresenting else { return }
 
         let root = SecondBarView(items: items, images: images) { [weak self] item in
             self?.onActivate(item)
@@ -84,6 +87,8 @@ final class SecondBarPanel {
     }
 
     func hide() {
+        showTask?.cancel()
+        showTask = nil
         isPresenting = false
         hidePanelOnly()
     }
@@ -169,8 +174,8 @@ final class SecondBarPanel {
         let visible = screen.frame
         let margin: CGFloat = 8
         // Top-right corner, just under the menu bar.
-        let x = visible.maxX - size.width - margin
-        let y = visible.maxY - size.height - (NSStatusBar.system.thickness) - 2
+        let x = max(visible.minX + margin, visible.maxX - size.width - margin)
+        let y = visible.maxY - size.height - max(screen.safeAreaInsets.top, NSStatusBar.system.thickness) - 2
         panel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 }

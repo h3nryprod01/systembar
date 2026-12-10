@@ -29,11 +29,12 @@ struct MenuBarItem: Identifiable {
 ///
 /// Note: items SystemBar has pushed off the left screen edge will report frames
 /// with negative / off-screen x, which is how we know they're currently hidden.
+@MainActor
 enum MenuBarScanner {
     /// Plausible width range for a single status-item icon. Anything wider is the
     /// app-menu region or a layout spacer, not an icon we want to show.
     private static let minIconWidth: CGFloat = 8
-    private static let maxIconWidth: CGFloat = 64
+    private static let maxIconWidth: CGFloat = 400
 
     /// Scan menu-bar status items, optionally limited to a single screen.
     ///
@@ -61,6 +62,13 @@ enum MenuBarScanner {
         // share that anchor.
         let mainHeight = NSScreen.screens.first?.frame.height ?? 0
 
+        // On macOS 26 every status-item window is reported as owned by Control
+        // Center, so our own items can't be spotted by pid/owner. Match them by
+        // frame against our own status-bar windows instead.
+        let ownFrames = NSApp.windows
+            .filter { $0.level.rawValue == statusLayer }
+            .map(\.frame)
+
         let items: [MenuBarItem] = raw.compactMap { info in
             guard
                 let layer = info[kCGWindowLayer as String] as? Int, layer == statusLayer,
@@ -73,7 +81,7 @@ enum MenuBarScanner {
             let windowID = info[kCGWindowNumber as String] as? CGWindowID ?? 0
 
             // Skip our own control items — they shouldn't list themselves.
-            if owner == "SystemBar" { return nil }
+            if pid == getpid() { return nil }
 
             // Keep only things that look like real status-item icons. The status
             // layer also contains wide non-icon windows (the app-menu area,
@@ -101,6 +109,10 @@ enum MenuBarScanner {
                 let barBottom = barTop - max(NSStatusBar.system.thickness, 24) - 4
                 guard cocoaFrame.midY <= barTop, cocoaFrame.midY >= barBottom else { return nil }
             }
+
+            if ownFrames.contains(where: {
+                abs($0.minX - cocoaFrame.minX) < 3 && abs($0.width - cocoaFrame.width) < 3
+            }) { return nil }
 
             return MenuBarItem(id: windowID, pid: pid, ownerName: owner, frame: cocoaFrame)
         }
