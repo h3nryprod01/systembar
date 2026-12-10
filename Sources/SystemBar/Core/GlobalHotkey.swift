@@ -28,6 +28,7 @@ final class GlobalHotkey {
     @discardableResult
     func register() -> Bool {
         guard ref == nil else { return true }
+        if handler != nil { RemoveEventHandler(handler); handler = nil }
 
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -42,7 +43,7 @@ final class GlobalHotkey {
             GetEventParameter(event, EventParamName(kEventParamDirectObject),
                               EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &hkID)
-            if hkID.id == GlobalHotkey.id {
+            if hkID.signature == GlobalHotkey.signature && hkID.id == GlobalHotkey.id {
                 let me = Unmanaged<GlobalHotkey>.fromOpaque(userData).takeUnretainedValue()
                 Task { @MainActor in me.onFire() }
             }
@@ -54,6 +55,7 @@ final class GlobalHotkey {
                                          hkID, GetApplicationEventTarget(), 0, &ref)
         if status != noErr {
             NSLog("SystemBar: hotkey registration failed (status \(status)) for \(description)")
+            if let handler { RemoveEventHandler(handler); self.handler = nil }
             return false
         }
         return true

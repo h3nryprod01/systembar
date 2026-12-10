@@ -41,8 +41,8 @@ struct OnboardingView: View {
                  "Collapse & reveal",
                  "Click the chevron (or press \(GlobalHotkey.displayName)) to hide everything left of the divider, and again to show it. macOS lets an app hide icons this way but can't drag them for you, which is why step 1 is manual.")
             step("3", "rectangle.on.rectangle",
-                 "Second Bar — shows ALL icons",
-                 "Click the chevron (in Second Bar mode) to open a floating, notch-safe panel listing EVERY menu bar icon — hidden and visible — so you can see and click any of them. Great for Control Center items that can't be arranged. Needs Screen Recording to capture each icon.")
+                 "Show All Icons — every icon in one panel",
+                 "Right-click the chevron → Show All Icons to open a floating, notch-safe panel listing EVERY menu bar icon — hidden and visible — so you can see and click any of them. Great for Control Center items that can't be arranged. Screen Recording (optional) lets it show each icon's real image.")
 
             Spacer()
             Text("You can reopen this guide any time from the right-click menu.")

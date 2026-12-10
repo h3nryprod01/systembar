@@ -44,20 +44,22 @@ floating, notch-safe panel.
 ### Homebrew (recommended)
 
 ```sh
-brew install --cask systembar
+brew tap h3nryprod01/systembar https://github.com/h3nryprod01/systembar
+brew install --cask h3nryprod01/systembar/systembar
 ```
 
 ### Manual
 
 Download `SystemBar.app` from [Releases](../../releases), move it to
-`/Applications`, and open it.
+`/Applications`, and open it. The app is not notarized, so on first launch
+right-click it → **Open**, or run `xattr -dr com.apple.quarantine /Applications/SystemBar.app`.
 
 ## Permissions
 
 | Feature | Permission | Why |
 |---|---|---|
 | Collapse / reveal | none | expanding-separator trick |
-| List items in the panel | none | reads the public window list |
+| List items in the panel | none | reads the public window list (placeholder glyphs without Screen Recording) |
 | Capture real icon images | Screen Recording | the only way to image another app's status item; **opt-in**, only for the panel |
 | Click an item from the panel | Accessibility | synthesizes a click into the owning app |
 

@@ -13,7 +13,11 @@ final class SettingsModel: ObservableObject {
         didSet { Preferences.shared.startCollapsed = startCollapsed }
     }
     @Published var launchAtLogin: Bool {
-        didSet { LaunchAtLogin.set(launchAtLogin) }
+        didSet {
+            LaunchAtLogin.set(launchAtLogin)
+            let actual = LaunchAtLogin.isEnabled
+            if actual != launchAtLogin { launchAtLogin = actual }
+        }
     }
     @Published var hotkeyEnabled: Bool {
         didSet {
@@ -39,6 +43,7 @@ final class SettingsModel: ObservableObject {
     func refresh() {
         hasAccessibility = MenuBarActivator.hasAccessibility
         hasScreenRecording = ScreenRecordingPermission.isGranted
+        launchAtLogin = LaunchAtLogin.isEnabled
     }
 }
 
@@ -69,7 +74,7 @@ struct SettingsView: View {
             }
 
             Section {
-                Text("Right-click the chevron → \"Open Second Bar\" to see ALL menu bar icons — including hidden Control Center items — in a floating, notch-safe panel. Capturing their real images needs Screen Recording.")
+                Text("Right-click the chevron → \"Show All Icons\" to see ALL menu bar icons — including hidden Control Center items — in a floating, notch-safe panel. Capturing their real images needs Screen Recording.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             } header: {
@@ -119,6 +124,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 440, height: 520)
         .onAppear { model.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.refresh() }
     }
 
     @ViewBuilder
