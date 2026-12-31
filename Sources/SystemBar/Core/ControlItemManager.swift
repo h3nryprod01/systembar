@@ -457,11 +457,6 @@ final class ControlItemManager {
             action: #selector(openSettingsMenu),
             keyEquivalent: ","
         ))
-        menu.addItem(makeMenuItem(
-            title: "Support SystemBar",
-            symbol: "cup.and.saucer",
-            action: #selector(support)
-        ))
 
         menu.addItem(.separator())
 
@@ -511,10 +506,6 @@ final class ControlItemManager {
 
     private func showOnboarding(on screen: NSScreen? = nil) {
         onboarding.show(on: screen)
-    }
-
-    @objc private func support() {
-        Donate.open()
     }
 
     /// Keeps the bar expanded AND divider wide/highlighted for the entire time

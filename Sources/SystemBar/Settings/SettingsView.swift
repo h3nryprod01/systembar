@@ -356,7 +356,12 @@ struct SettingsView: View {
 
             HStack(spacing: 10) {
                 Button("Setup Guide\u{2026}") { actions.openOnboarding(hostScreen()) }
-                Button("GitHub Repository") {
+                Button("Check for Updates") {
+                    if let url = URL(string: "https://github.com/h3nryprod01/systembar/releases/latest") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                Button("GitHub") {
                     if let url = URL(string: "https://github.com/h3nryprod01/systembar") {
                         NSWorkspace.shared.open(url)
                     }
@@ -364,6 +369,15 @@ struct SettingsView: View {
                 Button("Support ☕") { Donate.open() }
                     .buttonStyle(.borderedProminent)
             }
+
+            Button("Crafted by Pocket Delta") {
+                if let url = URL(string: "https://pocketdelta.fun/en/apps/") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .buttonStyle(.link)
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
             Spacer()
         }
         .padding(24)

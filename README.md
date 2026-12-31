@@ -7,7 +7,7 @@
 A tidy, transparent menu-bar manager for macOS — now upgraded to **v2.0.0** for macOS 26 (Tahoe), notched MacBooks, and multi-display setups.
 
 ![Platform](https://img.shields.io/badge/macOS-14%2B-blue?style=flat-square)
-![Version](https://img.shields.io/badge/version-2.0.0-0A84FF?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.0.1-0A84FF?style=flat-square)
 ![Swift](https://img.shields.io/badge/Swift-6-orange?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPLv3-green?style=flat-square)
 [![Sponsor](https://img.shields.io/badge/%E2%98%95-Support-pink?style=flat-square)](https://paypal.me/CuongNguyen557)
@@ -24,14 +24,27 @@ A tidy, transparent menu-bar manager for macOS — now upgraded to **v2.0.0** fo
 - **Primary Click Mode** — Choose whether clicking the chevron / pressing `⌃⌥⌘B` collapses in place **or** opens Second Bar directly.
 - **Reliability & Race Fixes** — Fixed first-launch onboarding bug, `GlobalHotkey` handler leak, async Second Bar show/hide race, auto-rehide modal/hover races, per-display capture scaling, and added rotating diagnostic logs (`~/Library/Logs/SystemBar/systembar.log`).
 
+## Install
+
+### Homebrew (recommended)
+
+```sh
+brew install --cask h3nryprod01/systembar/systembar
+```
+
+### Manual
+
+Download the Apple-notarized `SystemBar.zip` from [GitHub Releases](https://github.com/h3nryprod01/systembar/releases/latest), unzip, and move `SystemBar.app` to `/Applications`.
+
 ## Build from Source
 
 ```sh
 ./scripts/bundle.sh            # → build/SystemBar.app (Apple Development signed)
+SYSTEMBAR_RELEASE=1 ./scripts/bundle.sh  # Developer ID + Hardened Runtime
 open build/SystemBar.app
 ```
 
-Requires Swift 6 / Xcode 26+, macOS 14+. Zero external dependencies.
+Requires Swift 6 / Xcode 26+, macOS 14+ (verified live on **macOS 26.5.1 Tahoe**). Zero external dependencies.
 
 ## Permissions
 
