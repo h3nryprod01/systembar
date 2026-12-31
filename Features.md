@@ -1,22 +1,28 @@
-# SystemBar v2.0.0 Features
+# SystemBar v2.0.2 Features
+
+Requires macOS 14+ on Apple Silicon (arm64).
 
 ## Menu Bar Management
 - **Collapse & Reveal** — One-click expanding-separator toggle with `20pt` draggable divider and safe reveal on quit.
 - **Primary Click Mode** — Choose whether left-clicking the chevron and pressing `⌃⌥⌘B` collapses/reveals in place **or** opens the floating Second Bar directly.
 - **Reveal Divider to Rearrange** — Keeps the bar expanded and highlights a wide `44pt` divider while pausing auto-collapse until `Done` is clicked.
 - **Notch Clearance Diagnostics** — Detects MacBook notch overlap (`Safe` / `Tight` / `Blocked by notch`), tints the chevron orange if clipped, shows live status in the context menu and Settings.
-- **Move Chevron Right (Notch-Safe)** — One-click recovery clearing saved status-item positions and recreating `chevron` at the rightmost slot.
-- **Auto-Collapse Timer** — Configurable `0–60s` delay (`0 = Never`), automatically paused during Second Bar, divider rearranging, hover, and search.
+- **Move Chevron Right (Notch-Safe)** — One-click recovery that recreates only `chevron` at the rightmost slot; your `divider` position and hidden/pinned arrangement stay as they were.
+- **Notch Auto-Rescue** — Does the same automatically when the chevron is clipped (on by default). Skipped while the menu bar is auto-hidden or an app is full-screen, and limited to two attempts per display setup.
+- **Auto-Collapse Timer** — Configurable `0–60s` delay (`0 = Never`), used exactly as set and paused during Second Bar, divider rearranging, hover, and search.
 - **Multi-Display Awareness** — Tracks click event screen for secondary-display hints with a persistent "Don't show this tip again" option.
 
 ## Floating Second Bar (Notch-Safe)
 - **Frosted-Glass HUD Panel** — Dark vibrant `NSVisualEffectView` (`.hudWindow`), rounded `16pt` frame, specular hairline border, clamped safely inside `visibleFrame` and below the menu bar/notch.
-- **macOS 26 Control Center Awareness** — Resolves real app names and icons from bundle identifiers hosted under `Control Center`, filters out SystemBar's own items, and includes wide status items like tickers and clocks (`8–165pt`).
-- **Live ScreenCaptureKit Snapshots** — Captures crisp per-item images using each monitor's `backingScaleFactor`, with graceful app-icon fallback when Screen Recording is off.
+- **macOS 26 Control Center Awareness** — Resolves app names and icons from bundle identifiers hosted under `Control Center` (requires Screen Recording on macOS 26), filters out SystemBar's own items, and includes wide status items like tickers and clocks (`8–165pt`).
+- **Live ScreenCaptureKit Snapshots** — Captures crisp per-item images using each monitor's `backingScaleFactor`, including hidden icons as soon as they are revealed.
+- **Without Screen Recording** — macOS 14/15 shows app names and app icons. macOS 26 withholds item names, so most tiles are generic `Menu Bar Item`s and the panel explains what granting the permission adds.
+- **External-Display Click-Through** — Notched items are clicked on another display only when their replica is a unique match by width and neighbours; otherwise the click is aborted and the app is brought forward.
+- **Restores Your Bar** — Closing the panel re-collapses a bar that was collapsed; clicking an item keeps it revealed until auto-collapse.
 - **Instant Search & Filter Pills** — Filter live by app name, bundle ID, or state (`All` / `Hidden` / `Visible` / `System`).
 - **Status Badges** — Cyan dot for collapsed/hidden items, orange dot for items overlapping the notch, plus header counters (`N icons`, `N hidden`, `N notch`).
-- **Display Switcher** — Switch between primary (rich bundle-ID names) and secondary displays when multiple monitors are attached.
-- **Keyboard Navigation** — Full `↑↓←→` grid navigation, `Return` to activate, `Esc` to close, plus live footer preview showing app name, state badge, and bundle ID.
+- **Display Switcher** — Automatically opens on the display exposing the most resolved app names (ties favor non-notched displays) and lets you switch freely between attached monitors; sibling-display replica matching backfills names when macOS 26 exposes bundle identifiers on only one display.
+- **Keyboard Navigation** — Full `↑↓←→` grid navigation, `Return` to activate, `Esc` to close. While typing a search, `←→` move the caret and input-method composition is left alone. Includes a live footer preview showing app name, state badge, and bundle ID.
 - **Quick Actions** — Refresh, Settings, and Close buttons directly in the panel header.
 
 ## Settings & Onboarding

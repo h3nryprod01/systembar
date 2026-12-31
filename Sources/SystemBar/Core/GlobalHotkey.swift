@@ -36,12 +36,9 @@ final class GlobalHotkey {
     private(set) var status: HotkeyStatus = .disabled {
         didSet {
             guard status != oldValue else { return }
-            onStatusChange?(status)
             NotificationCenter.default.post(name: .systemBarDiagnosticsChanged, object: nil)
         }
     }
-
-    var onStatusChange: ((HotkeyStatus) -> Void)?
 
     // ⌃⌥⌘B — avoids ⌥⌘Space (Finder search) and other common system combos.
     private static let keyCode = UInt32(kVK_ANSI_B)

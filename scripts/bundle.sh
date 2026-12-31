@@ -12,6 +12,41 @@ CONFIG="${1:-release}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/build/SystemBar.app"
 
+# Pick a STABLE signing identity so macOS keeps the granted TCC permissions across
+# rebuilds. Ad-hoc signing changes the cdhash every build and wipes them.
+# Priority:
+#   1) SYSTEMBAR_IDENTITY env var (explicit override)
+#   2) SYSTEMBAR_RELEASE=1 → "Developer ID Application", or fail: a release must
+#      never fall back to a development identity
+#   3) the machine's "Apple Development" identity (keeps local TCC permissions)
+#   4) a self-signed "SystemBar Dev" identity if it exists
+#   5) ad-hoc fallback (permissions will reset each build)
+# SYSTEMBAR_RELEASE=1 always enables the hardened runtime and a secure timestamp.
+find_identity() {
+    security find-identity -v -p codesigning 2>/dev/null \
+        | grep -m1 "$1" | sed -E 's/.*"(.*)"/\1/' || true
+}
+
+IDENTITY="${SYSTEMBAR_IDENTITY:-}"
+SIGN_FLAGS=(--force --deep)
+if [ "${SYSTEMBAR_RELEASE:-0}" = "1" ]; then
+    SIGN_FLAGS+=(--options runtime --timestamp)
+    [ -n "$IDENTITY" ] || IDENTITY="$(find_identity "Developer ID Application")"
+    if [ -z "$IDENTITY" ]; then
+        echo "✗ SYSTEMBAR_RELEASE=1 but no \"Developer ID Application\" identity was found in the keychain." >&2
+        echo "  Install the certificate or set SYSTEMBAR_IDENTITY. Nothing was built." >&2
+        exit 1
+    fi
+    # An override (name or hash) must be one of the installed Developer IDs too.
+    DEVELOPER_IDS="$(security find-identity -v -p codesigning 2>/dev/null | grep "Developer ID Application" || true)"
+    if [ "$IDENTITY" = "-" ] || [[ "$DEVELOPER_IDS" != *"$IDENTITY"* ]]; then
+        echo "✗ SYSTEMBAR_RELEASE=1 but \"$IDENTITY\" is not an installed Developer ID Application identity. Nothing was built." >&2
+        exit 1
+    fi
+fi
+[ -n "$IDENTITY" ] || IDENTITY="$(find_identity "Apple Development")"
+[ -n "$IDENTITY" ] || IDENTITY="$(find_identity "SystemBar Dev")"
+
 echo "▸ Building ($CONFIG)…"
 swift build -c "$CONFIG" --package-path "$ROOT"
 
@@ -25,29 +60,6 @@ cp "$ROOT/scripts/Info.plist" "$APP/Contents/Info.plist"
 # App icon (shows in dialogs, Finder, Cmd-Tab, etc.)
 if [ -f "$ROOT/assets/AppIcon.icns" ]; then
     cp "$ROOT/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-fi
-
-# Sign with a STABLE identity so macOS keeps the granted TCC permissions across
-# rebuilds. Ad-hoc signing changes the cdhash every build and wipes them.
-# Priority:
-#   1) SYSTEMBAR_IDENTITY env var (explicit override)
-#   2) SYSTEMBAR_RELEASE=1 → "Developer ID Application" with hardened runtime
-#   3) the machine's "Apple Development" identity (keeps local TCC permissions)
-#   4) a self-signed "SystemBar Dev" identity if it exists
-#   5) ad-hoc fallback (permissions will reset each build)
-IDENTITY="${SYSTEMBAR_IDENTITY:-}"
-SIGN_FLAGS=(--force --deep)
-if [ -z "$IDENTITY" ] && [ "${SYSTEMBAR_RELEASE:-0}" = "1" ]; then
-    IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
-        | grep -m1 "Developer ID Application" | sed -E 's/.*"(.*)"/\1/')"
-    SIGN_FLAGS+=(--options runtime --timestamp)
-fi
-if [ -z "$IDENTITY" ]; then
-    IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
-        | grep -m1 "Apple Development" | sed -E 's/.*"(.*)"/\1/' || true)"
-fi
-if [ -z "$IDENTITY" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q "SystemBar Dev"; then
-    IDENTITY="SystemBar Dev"
 fi
 
 if [ -n "$IDENTITY" ]; then

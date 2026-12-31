@@ -9,6 +9,11 @@ enum SecondBarFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum SelectionSource {
+    case keyboard
+    case hover
+}
+
 /// Shared keyboard & interaction state owned by `SecondBarPanel`.
 @MainActor
 final class SecondBarState: ObservableObject {
@@ -24,8 +29,10 @@ final class SecondBarState: ObservableObject {
     @Published var selectedScreenIndex: Int = 0
     @Published var isLoading: Bool = false
     @Published var hasScreenRecording: Bool = ScreenRecordingPermission.isGranted
-    @Published var hasAccessibility: Bool = MenuBarActivator.hasAccessibility
     @Published var notchClearance: NotchClearance = .noNotch
+    /// Only keyboard moves may scroll the grid; scrolling under the pointer
+    /// changes the hovered tile and makes the grid jitter.
+    var lastSelectionSource: SelectionSource = .keyboard
 
     let gridColumns = 6
 
@@ -52,7 +59,7 @@ final class SecondBarState: ObservableObject {
     }
 
     var notchedCount: Int {
-        items.filter { $0.placement == .notched }.count
+        items.filter { $0.badgePlacement == .notched }.count
     }
 
     var activeItem: MenuBarItem? {
@@ -78,6 +85,7 @@ final class SecondBarState: ObservableObject {
         let list = filteredItems
         guard !list.isEmpty else { return }
         hoveredID = nil
+        lastSelectionSource = .keyboard
         let delta = dx + dy * gridColumns
         let next = min(max(0, selectedIndex + delta), list.count - 1)
         selectedIndex = next
@@ -285,14 +293,23 @@ struct SecondBarView: View {
         .padding(.vertical, 9)
     }
 
+    /// macOS 26 withholds item names (not just pixels) without Screen Recording.
+    private var permissionNotice: String {
+        if #available(macOS 26, *) {
+            return "Grant Screen Recording to show app names and live icon captures on macOS 26."
+        }
+        return "Screen Recording is off — showing app icons instead of live menu bar captures."
+    }
+
     private var permissionBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
                 .font(.system(size: 12))
-            Text("Screen Recording is off — showing app icons instead of live menu bar captures.")
+            Text(permissionNotice)
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
             Spacer()
             Button("Enable…") {
                 ScreenRecordingPermission.request()
@@ -353,6 +370,7 @@ struct SecondBarView: View {
                                 onTap: { onTap(item) },
                                 onHover: { hovering in
                                     if hovering {
+                                        state.lastSelectionSource = .hover
                                         state.hoveredID = item.id
                                         state.selectedIndex = index
                                     } else if state.hoveredID == item.id {
@@ -367,6 +385,7 @@ struct SecondBarView: View {
                 }
                 .frame(height: min(max(naturalHeight, 92), 316))
                 .onChange(of: state.selectedIndex) { _, newIndex in
+                    guard state.lastSelectionSource == .keyboard else { return }
                     let current = state.filteredItems
                     if current.indices.contains(newIndex) {
                         withAnimation(.easeOut(duration: 0.12)) {
@@ -388,7 +407,7 @@ struct SecondBarView: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                Text(active.placement.label)
+                Text(active.badgePlacement.label)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(badgeColor(for: active))
                     .padding(.horizontal, 6)
@@ -432,7 +451,7 @@ struct SecondBarView: View {
     }
 
     private func badgeColor(for item: MenuBarItem) -> Color {
-        switch item.placement {
+        switch item.badgePlacement {
         case .notched: return Color(red: 1.0, green: 0.72, blue: 0.30)
         case .hidden: return Color(red: 0.45, green: 0.88, blue: 1.0)
         case .visible: return item.isSystemItem ? Color.white.opacity(0.72) : Color(red: 0.42, green: 0.90, blue: 0.56)
@@ -469,7 +488,7 @@ private struct SecondBarItemTile: View {
     private var highlighted: Bool { isSelected || isHovered }
 
     private var statusColor: Color? {
-        switch item.placement {
+        switch item.badgePlacement {
         case .notched: return Color(red: 1.0, green: 0.72, blue: 0.30)
         case .hidden: return Color(red: 0.45, green: 0.88, blue: 1.0)
         case .visible: return nil
@@ -554,8 +573,8 @@ private struct SecondBarItemTile: View {
             .animation(.easeOut(duration: 0.12), value: highlighted)
         }
         .buttonStyle(.plain)
-        .help("\(item.displayName) (\(item.placement.label))")
-        .accessibilityLabel("\(item.displayName), \(item.placement.label)")
+        .help("\(item.displayName) (\(item.badgePlacement.label))")
+        .accessibilityLabel("\(item.displayName), \(item.badgePlacement.label)")
         .onHover(perform: onHover)
     }
 }

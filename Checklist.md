@@ -1,4 +1,4 @@
-# SystemBar v2.0.0 Checklist
+# SystemBar v2.0.2 Checklist
 
 ## Phase 1 — Source Audit & Real Bug Discovery (v0.2.0)
 - [x] Read all 17 Swift source files, `Package.swift`, `scripts/bundle.sh`, `scripts/Info.plist`, `Casks/systembar.rb`
@@ -17,7 +17,7 @@
 - [x] Upgrade `SettingsView.swift`, `SettingsWindowController.swift`, `OnboardingWindow.swift`, `LaunchAtLogin.swift`, `ScreenRecordingPermission.swift` (4 tabs, full-width slider, consistent status pills, non-redundant permissions copy, same-display Onboarding without footer truncation)
 - [x] Bump version to `2.0.0` (`scripts/Info.plist`, `Casks/systembar.rb`, docs)
 - [x] Build & sign `build/SystemBar.app` via `scripts/bundle.sh` (`0 errors, 0 warnings`, signed with `Apple Development`)
-- [x] Replace running v0.2.0 process with v2.0.0 (`PID 56254`) and verify startup logs + TCC permissions (`screenRecording=true`, `accessibility=true`, `hotkey=registered(⌃⌥⌘B)`)
+- [x] Replace running v0.2.0 process with v2.0.0 and verify startup logs + TCC permissions (`screenRecording=true`, `accessibility=true`, `hotkey=registered(⌃⌥⌘B)`)
 - [x] Auto-rescue chevron from notch on main display (`autoRescueFromNotch` default ON, `Preferred Position = 1` set AFTER `removeStatusItem` while divider expanded, preserving user's `divider` position!) — verified live `clipped(0pt) → safe(444pt)` at `x = 1293` between Siri and Control Center!
 
 ## Phase 3 — Live QA with Gemini Helium (High) via `cua-macos-gui`
@@ -29,14 +29,28 @@
   - [x] Tighten rounded border overlay directly onto strip-cropped image bounds (zero hollow outer boxes)
   - [x] Fix transient `1 notch` → `9 notch` dot flip (stable `9 hidden` / `1 notch`)
   - [x] Remove duplicate trailing `☕` emoji next to `cup.and.saucer` SF Symbol in context menu
-  - [x] Shorten display picker (`Built-in (Main)`) & widen panel (`690pt`) so `GeminiAppLauncher` fits in full
-  - [x] External-display replica click-through (`MenuBarScanner.resolveClickableTarget`) — verified live clicking `Ledgefolk` (`Hidden` on `display-1`) routed to `Kuycon P27L` (`wid=26170` at CG `(2430, 15)`) and opened the real `Ledgefolk` popover!
+  - [x] Shorten display picker (`Built-in (Main)`) & widen panel (`690pt`) so long app names fit in full
+  - [x] External-display replica click-through (`MenuBarScanner.resolveClickableTarget`) — verified live clicking a test app (`Hidden` on `display-1`) routed to a secondary external display and opened the app's real popover!
   - [x] Fixed `stripCrop` guard (`item.placement == .visible && item.isOnscreen`) — confirmed `stripCrop=6` (no menu text bleeding onto hidden tiles) and spotless `04_second_bar_final.png`
 - [x] Closed test windows cleanly & confirmed `0` orphan `cua-driver` processes
 
 ## Phase 4 — Final Report
 - [x] Stage final real screenshots in session artifact directory
-- [x] Update `systembar_v2_report.md` with Round 3 final screenshot, live click-through proof, and updated PID/log
+- [x] Update `systembar_v2_report.md` with Round 3 final screenshot, live click-through proof, and updated log
+
+## Phase 5 — v2.0.2 Review Fixes
+- [x] Fix review items C1, M1–M7 and the minor/hygiene list
+- [x] Add `Tests/SystemBarTests` (identity, geometry, notch clearance, replica matching, session & keys — 42/42 passing)
+- [x] Add sibling-display replica identity enrichment in `MenuBarScanner.scan()`, `$0.isOnscreen` guard in `hitTest`, and `preferredCatalogScreen(in:)` in `SecondBarPanel` (resolves macOS 26 dynamic single-display bundle-ID exposure)
+- [x] Update `Casks/systembar.rb` for Homebrew 7 (`depends_on macos: :sonoma` → `macOS >= 14 ✔`, zero deprecation warnings, `brew audit --cask` exit 0) and release `sha256`
+- [x] `swift build -c release`, `swift test`, Developer ID signing, Apple Notarization, stapling, and `spctl --assess` clean
+- [x] Live QA (macOS 26, dual display with notched main display): auto-open selects the catalog display with full named items (22/22 real names, 22/22 live icons, 0 generic placeholders), search filtering + `Esc` dismiss clean, `0` orphan processes
+- [x] Live QA: collapse restore, notch auto-rescue on main display, and click-through routing to an external display verified on macOS 26
+- [ ] Manual QA (deferred to avoid resetting live TCC): macOS 26 with Screen Recording off (unit-tested in `Tests/SystemBarTests`)
+- [ ] Manual QA (requires macOS 14/15 host): macOS 14 or 15 names and icons
+- [ ] Manual QA (non-default topologies): vertically stacked displays, auto-hidden menu bar, full-screen app, and Vietnamese/Japanese IME composition in search (core geometry/key logic unit-tested in `Tests/SystemBarTests`)
 
 ## Release Backlog
-- [ ] Update `Casks/systembar.rb` `sha256` upon publishing the GitHub Release zip
+- [x] Update `Casks/systembar.rb` `sha256` for the notarized v2.0.2 zip
+- [x] Final Claude Opus review (`APPROVE` — 0 Critical, 0 Major)
+- [ ] v2.0.3 backlog: strip `._*` AppleDouble entries when zipping (`ditto --noextattr` / `COPYFILE_DISABLE=1`), exclude generic `"System Item"` from catalog score / sibling early-exit, add unit tests for `hitTest` / `scan()` enrichment / `preferredCatalogScreen`

@@ -307,7 +307,7 @@ struct SettingsView: View {
                     title: "Screen Recording",
                     granted: model.hasScreenRecording,
                     grantedText: "Second Bar shows live menu bar captures.",
-                    deniedText: "Optional. Without it, Second Bar falls back to app icons.",
+                    deniedText: "Optional. On macOS 26, Second Bar needs it to show app names and icons.",
                     action: { ScreenRecordingPermission.request() }
                 )
 
@@ -323,7 +323,7 @@ struct SettingsView: View {
             }
 
             Section("Privacy Note") {
-                Text("SystemBar runs entirely locally on your Mac with zero network telemetry. Screen Recording is only used when you open Second Bar to snapshot individual status-item icons.")
+                Text("SystemBar runs entirely locally on your Mac with zero network telemetry. Screen Recording is used to snapshot status-item icons while Second Bar is open, and to read status-item names there and when checking SystemBar's own position near the notch. Logs stay on this Mac and record clicks as window IDs and screen coordinates only, never app names.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }

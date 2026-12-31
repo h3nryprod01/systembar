@@ -6,5 +6,7 @@ build/
 # Local-only logs & QA screenshots
 logs/
 
-# Claude Code harness (local-only)
+# Local editor/agent caches
 .claude/
+.codegraph/
+.cursor/

@@ -46,7 +46,6 @@ final class Preferences {
         static let suppressExternalDisplayHint = "SystemBar.suppressExternalDisplayHint"
         static let autoRescueFromNotch = "SystemBar.autoRescueFromNotch"
         static let chevronPosition = "NSStatusItem Preferred Position SystemBar.chevron"
-        static let dividerPosition = "NSStatusItem Preferred Position SystemBar.divider"
     }
 
     /// Captured ONCE during initialization so repeated reads never consume the
@@ -132,11 +131,5 @@ final class Preferences {
         if defaults.object(forKey: Key.chevronPosition) == nil {
             defaults.set(1, forKey: Key.chevronPosition)
         }
-    }
-
-    /// Clears macOS-saved positions for SystemBar's status items (full reset).
-    func resetMenuBarPositions() {
-        defaults.removeObject(forKey: Key.chevronPosition)
-        defaults.removeObject(forKey: Key.dividerPosition)
     }
 }

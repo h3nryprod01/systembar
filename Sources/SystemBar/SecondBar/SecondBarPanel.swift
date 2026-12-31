@@ -21,19 +21,25 @@ final class SecondBarPanel {
     private var isPresenting = false
     private var isHovering = false
     private var currentAnchor: NSScreen?
+    /// Badges recorded before revealing the bar; lives until `hide()`.
+    private var preRevealPlacements = PlacementSnapshot()
+    private var preferencesRefresh: Task<Void, Never>?
 
     private let state = SecondBarState()
+    private let controlWindows: () -> ControlItemWindows
     private let onActivate: (MenuBarItem) -> Void
     private let revealAndStay: () -> Void
     private let onOpenSettings: (NSScreen?) -> Void
-    private let onDismiss: () -> Void
+    private let onDismiss: (_ keepRevealed: Bool) -> Void
 
     init(
+        controlWindows: @escaping () -> ControlItemWindows,
         onActivate: @escaping (MenuBarItem) -> Void,
         revealAndStay: @escaping () -> Void,
         onOpenSettings: @escaping (NSScreen?) -> Void,
-        onDismiss: @escaping () -> Void
+        onDismiss: @escaping (_ keepRevealed: Bool) -> Void
     ) {
+        self.controlWindows = controlWindows
         self.onActivate = onActivate
         self.revealAndStay = revealAndStay
         self.onOpenSettings = onOpenSettings
@@ -45,19 +51,31 @@ final class SecondBarPanel {
     func toggle(anchor screen: NSScreen?) {
         if isVisible || isPresenting {
             hide()
-        } else {
-            Task { await show(anchor: screen) }
+            return
         }
-    }
-
-    func show(anchor screen: NSScreen?) async {
+        // Set synchronously so a rapid second toggle cancels this one instead of
+        // presenting twice.
+        isPresenting = true
         presentationToken &+= 1
         let token = presentationToken
-        isPresenting = true
+        Task { await show(anchor: screen, token: token) }
+    }
+
+    private func show(anchor screen: NSScreen?, token: UInt64) async {
+        guard token == presentationToken else { return }
 
         let screens = NSScreen.screens
-        let initialScreen = screens.first ?? screen ?? NSScreen.main
-        let displayScreen = screen ?? initialScreen
+        let displayScreen = screen ?? screens.first ?? NSScreen.main
+
+        // Snapshot placements on EVERY display BEFORE revealing so hidden/notched
+        // badges reflect the real collapsed state for the whole session, even
+        // after switching displays or toggling system items.
+        preRevealPlacements = PlacementSnapshot(MenuBarScanner.scan(controls: controlWindows()))
+
+        // Pick the screen with the most resolved app names (ties prefer a
+        // non-notched display for full live icon captures). Handles macOS 26
+        // dynamically exposing bundle IDs on either display.
+        let initialScreen = preferredCatalogScreen(in: screens) ?? displayScreen
         currentAnchor = initialScreen
         refreshScreenOptions(for: initialScreen)
 
@@ -67,25 +85,11 @@ final class SecondBarPanel {
         state.hoveredID = nil
         state.showLabels = Preferences.shared.showSecondBarLabels
         state.hasScreenRecording = ScreenRecordingPermission.isGranted
-        state.hasAccessibility = MenuBarActivator.hasAccessibility
-        state.notchClearance = MenuBarScanner.chevronNotchClearance(on: screens.first)
+        state.notchClearance = MenuBarScanner.chevronNotchClearance(controls: controlWindows())
         state.isLoading = true
 
-        // Snapshot placements BEFORE revealing so hidden/notched badges reflect
-        // the real collapsed state immediately.
-        let includeSystem = Preferences.shared.showSystemItemsInSecondBar
-        let preScan = MenuBarScanner.scan(on: initialScreen, includeSystemItems: includeSystem)
-        let prePlacementByID = Dictionary(uniqueKeysWithValues: preScan.map { ($0.id, $0.placement) })
-        let prePlacementByBundle = Dictionary(
-            preScan.compactMap { item -> (String, MenuBarItemPlacement)? in
-                guard let bundle = item.bundleIdentifier, !item.isSystemItem else { return nil }
-                return (bundle, item.placement)
-            },
-            uniquingKeysWith: { first, _ in first }
-        )
-
-        // Show panel IMMEDIATELY with real names + app icons (no 800ms lag!).
-        state.items = preScan
+        // Show panel IMMEDIATELY with names + app icons (no 800ms lag!).
+        state.items = scan(on: initialScreen)
         state.images = [:]
         state.stripBackedIDs = []
         state.clampSelection()
@@ -95,12 +99,7 @@ final class SecondBarPanel {
         try? await Task.sleep(nanoseconds: 220_000_000)
         guard token == presentationToken else { return }
 
-        let fresh = await scanAndCapture(
-            screen: initialScreen,
-            includeSystem: includeSystem,
-            prePlacementByID: prePlacementByID,
-            prePlacementByBundle: prePlacementByBundle
-        )
+        let fresh = await scanAndCapture(screen: initialScreen)
         guard token == presentationToken else { return }
 
         state.items = fresh.items
@@ -169,29 +168,54 @@ final class SecondBarPanel {
         updateAutoHideTimer()
     }
 
-    func hide() {
+    /// - Parameter keepRevealed: the user is interacting with a real menu-bar
+    ///   item, so the bar must not collapse underneath its menu or popover.
+    func hide(keepRevealed: Bool = false) {
         presentationToken &+= 1
         let wasActive = panel != nil || isPresenting
         isPresenting = false
         isHovering = false
+        preferencesRefresh?.cancel()
+        preRevealPlacements = PlacementSnapshot()
         hidePanelOnly()
         if wasActive {
-            onDismiss()
+            onDismiss(keepRevealed)
         }
     }
 
     func refreshPreferences() {
         state.showLabels = Preferences.shared.showSecondBarLabels
         state.hasScreenRecording = ScreenRecordingPermission.isGranted
-        state.hasAccessibility = MenuBarActivator.hasAccessibility
-        if isVisible {
-            Task { await refreshCurrentScreen() }
+
+        // Debounced: dragging the auto-collapse slider posts a change per step
+        // and each refresh runs a full capture.
+        preferencesRefresh?.cancel()
+        guard isVisible else { return }
+        preferencesRefresh = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.refreshCurrentScreen()
         }
     }
 
     private func activateAndHide(_ item: MenuBarItem) {
         onActivate(item)
-        hide()
+        hide(keepRevealed: true)
+    }
+
+    private func preferredCatalogScreen(in screens: [NSScreen]) -> NSScreen? {
+        guard screens.count > 1 else { return screens.first }
+        let controls = controlWindows()
+        return screens.max { a, b in
+            let aItems = MenuBarScanner.scan(on: a, controls: controls)
+            let bItems = MenuBarScanner.scan(on: b, controls: controls)
+            let aNamed = aItems.filter { $0.bundleIdentifier != nil }.count
+            let bNamed = bItems.filter { $0.bundleIdentifier != nil }.count
+            if aNamed != bNamed { return aNamed < bNamed }
+            let aUnnotched = MenuBarScanner.notchGap(for: a) == nil
+            let bUnnotched = MenuBarScanner.notchGap(for: b) == nil
+            return !aUnnotched && bUnnotched
+        }
     }
 
     private func refreshScreenOptions(for selected: NSScreen?) {
@@ -221,19 +245,13 @@ final class SecondBarPanel {
     }
 
     private func refreshCurrentScreen() async {
+        guard isVisible else { return }
         presentationToken &+= 1
         let token = presentationToken
         state.isLoading = true
         state.hasScreenRecording = ScreenRecordingPermission.isGranted
-        state.hasAccessibility = MenuBarActivator.hasAccessibility
 
-        let includeSystem = Preferences.shared.showSystemItemsInSecondBar
-        let fresh = await scanAndCapture(
-            screen: currentAnchor ?? NSScreen.screens.first,
-            includeSystem: includeSystem,
-            prePlacementByID: [:],
-            prePlacementByBundle: [:]
-        )
+        let fresh = await scanAndCapture(screen: currentAnchor ?? NSScreen.screens.first)
         guard token == presentationToken else { return }
         state.items = fresh.items
         state.images = fresh.images
@@ -242,38 +260,22 @@ final class SecondBarPanel {
         state.clampSelection()
     }
 
+    /// Live scan of `screen`, badged with the pre-reveal placements so revealing
+    /// the bar never flips Hidden items to Visible or In Notch.
+    private func scan(on screen: NSScreen?) -> [MenuBarItem] {
+        preRevealPlacements.badging(MenuBarScanner.scan(
+            on: screen,
+            includeSystemItems: Preferences.shared.showSystemItemsInSecondBar,
+            controls: controlWindows()
+        ))
+    }
+
     private func scanAndCapture(
-        screen: NSScreen?,
-        includeSystem: Bool,
-        prePlacementByID: [CGWindowID: MenuBarItemPlacement],
-        prePlacementByBundle: [String: MenuBarItemPlacement]
+        screen: NSScreen?
     ) async -> (items: [MenuBarItem], images: [CGWindowID: NSImage], stripBackedIDs: Set<CGWindowID>) {
-        let scanned = MenuBarScanner.scan(on: screen, includeSystemItems: includeSystem)
-        let merged = scanned.map { item -> MenuBarItem in
-            let preserved = prePlacementByID[item.id]
-                ?? item.bundleIdentifier.flatMap { prePlacementByBundle[$0] }
-            // Keep pre-reveal `.hidden` badges even when revealing temporarily
-            // slides those icons into the primary display's notch (fixes the
-            // transient `1 notch -> 9 notch` flip!).
-            guard let preserved, preserved != item.placement,
-                  (preserved == .hidden || item.placement == .visible) else {
-                return item
-            }
-            return MenuBarItem(
-                id: item.id,
-                pid: item.pid,
-                ownerName: item.ownerName,
-                windowName: item.windowName,
-                bundleIdentifier: item.bundleIdentifier,
-                displayName: item.displayName,
-                frame: item.frame,
-                placement: preserved,
-                isSystemItem: item.isSystemItem,
-                isOnscreen: item.isOnscreen
-            )
-        }
-        let capture = await MenuBarItemCapture.captureImages(for: merged, targetScreenFrame: screen?.frame)
-        return (merged, capture.images, capture.stripBackedIDs)
+        let items = scan(on: screen)
+        let capture = await MenuBarItemCapture.captureImages(for: items, targetScreenFrame: screen?.frame)
+        return (items, capture.images, capture.stripBackedIDs)
     }
 
     private func updateAutoHideTimer() {
@@ -283,12 +285,12 @@ final class SecondBarPanel {
         let seconds = Preferences.shared.autoRehideSeconds
         guard seconds > 0 else { return }
         autoHideTimer = Timer.scheduledTimer(
-            withTimeInterval: TimeInterval(max(12, seconds)),
+            withTimeInterval: TimeInterval(seconds),
             repeats: false
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if !self.state.query.isEmpty {
+                if !self.state.query.isEmpty || self.searchEditor?.hasMarkedText() == true {
                     self.updateAutoHideTimer()
                     return
                 }
@@ -311,8 +313,25 @@ final class SecondBarPanel {
         dismissMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
-            Task { @MainActor in self?.hide() }
+            let click = NSEvent.mouseLocation
+            Task { @MainActor in self?.handleOutsideClick(at: click) }
         }
+    }
+
+    private func handleOutsideClick(at click: NSPoint) {
+        guard isVisible else { return }
+        let target = MenuBarScanner.hitTest(click, controls: controlWindows())
+        // The chevron's own action closes the panel; closing it here as well would
+        // make that action open it again.
+        if target == .chevron { return }
+        // Clicking a real icon in the revealed bar also counts as using it.
+        hide(keepRevealed: target == .item)
+    }
+
+    /// The search field's editor while it has focus: SwiftUI text fields edit
+    /// through the window's shared `NSTextView`.
+    private var searchEditor: NSTextView? {
+        panel?.firstResponder as? NSTextView
     }
 
     private func removeDismissMonitor() {
@@ -325,35 +344,27 @@ final class SecondBarPanel {
     private func installKeyMonitor() {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.panel != nil, event.window == self.panel else { return event }
-            switch event.keyCode {
-            case 53: // Esc
+            guard let self, let panel = self.panel, event.window == panel else { return event }
+            let editor = self.searchEditor
+            let action = SecondBarKeyAction.resolve(
+                keyCode: event.keyCode,
+                isEditingText: editor.map { !$0.string.isEmpty } ?? false,
+                isComposing: editor?.hasMarkedText() ?? false
+            )
+            switch action {
+            case .close:
                 self.hide()
-                return nil
-            case 123: // Left
-                self.state.moveSelection(dx: -1, dy: 0)
+            case .move(let dx, let dy):
+                self.state.moveSelection(dx: dx, dy: dy)
                 self.updateAutoHideTimer()
-                return nil
-            case 124: // Right
-                self.state.moveSelection(dx: 1, dy: 0)
-                self.updateAutoHideTimer()
-                return nil
-            case 125: // Down
-                self.state.moveSelection(dx: 0, dy: 1)
-                self.updateAutoHideTimer()
-                return nil
-            case 126: // Up
-                self.state.moveSelection(dx: 0, dy: -1)
-                self.updateAutoHideTimer()
-                return nil
-            case 36, 76: // Return / Enter
+            case .activate:
                 if let active = self.state.activeItem {
                     self.activateAndHide(active)
                 }
-                return nil
-            default:
+            case .passThrough:
                 return event
             }
+            return nil
         }
     }
 

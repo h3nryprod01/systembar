@@ -8,6 +8,11 @@ let package = Package(
         .executableTarget(
             name: "SystemBar",
             path: "Sources/SystemBar"
+        ),
+        .testTarget(
+            name: "SystemBarTests",
+            dependencies: ["SystemBar"],
+            path: "Tests/SystemBarTests"
         )
     ]
 )

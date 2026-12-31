@@ -3,9 +3,11 @@ import AppKit
 /// Activates the *real* menu-bar item that a Second Bar proxy stands for.
 ///
 /// When an item is trapped behind the MacBook notch on the primary display,
-/// `MenuBarScanner.resolveClickableTarget(for:)` locates its live, on-screen
-/// replica on a connected non-notched external display so clicking it still
-/// opens the real menu/popover instead of hitting the camera housing.
+/// `MenuBarScanner.resolveClickableTarget(for:controls:)` locates its live,
+/// on-screen replica on a connected non-notched external display so clicking it
+/// still opens the real menu/popover instead of hitting the camera housing.
+///
+/// Logs identify items by window ID and coordinates only, never by app name.
 @MainActor
 enum MenuBarActivator {
     static var hasAccessibility: Bool {
@@ -17,9 +19,13 @@ enum MenuBarActivator {
         _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
     }
 
-    static func click(_ item: MenuBarItem, reveal: () -> Void) {
+    static func click(
+        _ item: MenuBarItem,
+        reveal: () -> Void,
+        controls: @escaping @MainActor () -> ControlItemWindows
+    ) {
         guard hasAccessibility else {
-            SystemBarLogger.log("Accessibility missing when attempting to click '\(item.displayName)'", level: "WARN")
+            SystemBarLogger.log("Accessibility missing when attempting to click wid=\(item.id)", level: "WARN")
             requestAccessibility()
             return
         }
@@ -27,32 +33,35 @@ enum MenuBarActivator {
         reveal()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-            if let resolved = MenuBarScanner.resolveClickableTarget(for: item) {
-                if let via = resolved.viaExternalScreen {
-                    SystemBarLogger.log("Routing notched item '\(item.displayName)' click to external screen '\(via)'")
+            switch MenuBarScanner.resolveClickableTarget(for: item, controls: controls()) {
+            case .target(let id, let frame, let viaExternalDisplay):
+                if viaExternalDisplay {
+                    SystemBarLogger.log("Routing wid=\(item.id) to its replica wid=\(id) on an external display")
                 }
-                postClick(at: resolved.target.frame, label: item.displayName, id: resolved.target.id)
-                return
-            }
-
-            // Truly unreachable (e.g. single-display MacBook where the item is
-            // hidden behind the notch with no external replica). Don't misfire
-            // into the app's menu bar text; log clearly and activate the app if possible.
-            SystemBarLogger.log("No clickable on-screen target for '\(item.displayName)' (wid=\(item.id), placement=\(item.placement.rawValue))", level: "WARN")
-            if let bundleID = item.bundleIdentifier,
-               let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
-                running.activate(options: [.activateAllWindows])
-                SystemBarLogger.log("Fallback: brought '\(item.displayName)' app to front")
-            } else {
-                NSSound.beep()
+                postClick(at: frame, id: id)
+            case .unreachable(let reason):
+                activateOwningApp(of: item, reason: reason)
             }
         }
     }
 
-    private static func postClick(at cocoaFrame: CGRect, label: String, id: CGWindowID) {
+    /// The item can't be clicked safely (hidden behind the notch with no certain
+    /// replica). Don't misfire; bring its app forward if we know which one it is.
+    private static func activateOwningApp(of item: MenuBarItem, reason: String) {
+        SystemBarLogger.log("Click aborted for wid=\(item.id) (\(reason), placement=\(item.currentPlacement.rawValue))", level: "WARN")
+        if let bundleID = item.bundleIdentifier,
+           let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+            running.activate(options: [.activateAllWindows])
+            SystemBarLogger.log("Fallback: activated the owning app of wid=\(item.id)")
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    private static func postClick(at cocoaFrame: CGRect, id: CGWindowID) {
         let screenHeight = NSScreen.screens.first?.frame.height ?? 0
         let point = CGPoint(x: cocoaFrame.midX, y: screenHeight - cocoaFrame.midY)
-        SystemBarLogger.log("Click-through '\(label)' (wid=\(id)) at CG (\(Int(point.x)), \(Int(point.y)))")
+        SystemBarLogger.log("Click-through wid=\(id) at CG (\(Int(point.x)), \(Int(point.y)))")
 
         warp(to: point)
         post(.leftMouseDown, at: point)
