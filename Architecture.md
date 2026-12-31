@@ -1,4 +1,4 @@
-# SystemBar v2.0.2 Architecture
+# SystemBar v2.0.3 Architecture
 
 SystemBar is a native macOS menu-bar manager (`LSUIElement` accessory app, zero external dependencies, Swift 6 / AppKit + SwiftUI, macOS 14+, Apple Silicon / arm64).
 
@@ -15,7 +15,8 @@ Sources/SystemBar/
 │   ├── Preferences.swift                # UserDefaults wrapper, one-shot isFirstLaunch flag, chevron position
 │   └── SystemBarLogger.swift            # Rotating runtime logger + legacy startup cache snapshot
 ├── SecondBar/
-│   ├── MenuBarLogic.swift               # Pure, unit-tested rules: identity, geometry, notch clearance, replica matching, keys
+│   ├── MenuBarLogic.swift               # Pure, unit-tested rules: identity, geometry, notch clearance, replica & AX matching, keys
+│   ├── MenuBarAXResolver.swift          # Cached AXExtrasMenuBar owner resolver & direct AXPress for single-display notched items
 │   ├── MenuBarScanner.swift             # Window-list reader that feeds MenuBarLogic and builds MenuBarItems
 │   ├── MenuBarItemCapture.swift         # ScreenCaptureKit single-window capture with per-display Retina scale
 │   ├── MenuBarActivator.swift           # Accessibility click-through using fresh windowID scan + logging
@@ -42,7 +43,7 @@ Tests/SystemBarTests/                    # `swift test`; no WindowServer needed
 
 ### 2. Menu Bar Scanning
 - **macOS 14/15:** each app owns its status windows, so bundle ID, name, and icon come from `NSRunningApplication(processIdentifier:)`.
-- **macOS 26:** third-party status items are hosted by Control Center. `kCGWindowName` contains real bundle identifiers on **only one** display's replica set — and macOS 26 may swap which display holds them mid-session — while other displays show generic `Item-0` or system names (`Clock`, `WiFi`, `Battery`, `FocusModes`, `Siri`, `BentoBox-0`). `MenuBarScanner.scan()` backfills unnamed items from sibling displays via `ReplicaMatcher` (unique matches only, keeping the original window ID, frame, and placement).
+- **macOS 26:** third-party status items are hosted by Control Center. On dual displays `kCGWindowName` contains real bundle identifiers on one display's replica set (which may swap mid-session) while other displays show generic `Item-0`; on a **single display** macOS 26 exposes only `Item-0`. `MenuBarScanner.scan()` first backfills from sibling displays via `ReplicaMatcher`, then resolves remaining `Item-0` items through `MenuBarAXResolver` (`AXExtrasMenuBar` child frames matched via `AXFrameMatcher` with bounded timeouts and PID caching) so every visible and notched item gets its real app name, PID, and icon.
 - **macOS 26 without Screen Recording:** `kCGWindowName` is withheld. Unnamed items are labelled `Menu Bar Item` (not system); only an item at least 110pt wide at the screen's right edge is still called `Clock`.
 - SystemBar's own items are recognised from the `NSStatusItem` windows that `ControlItemManager` passes in: exact window ID, then exact frame (Control Center may list the item under another ID), then own owner/name for replicas on other displays. Unnamed replicas on other displays can't be recognised without Screen Recording.
 - Windows are matched to displays on both X and Y, inside each screen's top menu-bar strip, so stacked displays don't mix.
@@ -53,12 +54,12 @@ Tests/SystemBarTests/                    # `swift test`; no WindowServer needed
 - `MenuBarScanner.chevronNotchClearance(controls:)` compares the primary-display chevron's `minX` against the right edge of the notch gap:
   - `.noNotch`, `.safe(clearance >= 24pt)`, `.tight(0 <= clearance < 24pt)`, `.clipped(overlap >= 0)`.
 - Sampling is skipped while the menu bar is auto-hidden, an app is full-screen, or SystemBar has temporarily expanded the bar.
-- `ControlItemManager.resetControlPositions()` recreates only `chevron` with `Preferred Position = 1`; the `divider` item and its saved position are untouched.
+- `ControlItemManager.resetControlPositions()` expands the divider, clears `chevron.autosaveName = nil` and fully releases the old `NSStatusItem` before waiting `0.25s`, writing `Preferred Position = 1.0` + `Visible = true`, and recreating `chevron` (keeping `divider` untouched). `applyCollapsed()` refuses to expand the divider if `chevron` sits to its left (`isChevronLeftOfDivider`), and reopening `SystemBar.app` (`applicationShouldHandleReopen`) auto-rescues a clipped chevron and opens Second Bar.
 - Auto-rescue runs asynchronously, never inside a button or menu action, with at most two attempts (60s apart) until the display setup changes.
 
-### 4. Click-Through to Another Display
-- If an item can't be clicked where it is, `ReplicaMatcher` looks for its replica on an un-notched display by comparing the widths of the item and its neighbours. Both rows are built by the same `locate` pass without identity filtering.
-- Only a pattern that is unique in both rows is clicked. Otherwise the click is aborted, the reason is logged, and the owning app is activated if its bundle ID is known.
+### 4. Click-Through & Single-Display `In Notch` Activation
+- If an item can't be clicked where it is, `ReplicaMatcher` looks for its replica on an un-notched display by comparing the widths of the item and its neighbours. Only a unique match in both rows is clicked via `CGEvent`.
+- When no un-notched display is connected (single-display notched MacBook) or no unique replica exists, `MenuBarAXResolver.press(item:liveFrame:)` invokes `AXPress` (with `AXShowMenu` fallback for third-party items and modal-menu timeout detection) directly on the owning app's `AXExtrasMenuBar` child — opening real menus/popovers even while trapped behind the notch. Only if AX activation is unavailable does SystemBar fall back to bringing the owning app forward.
 
 ### 5. Second Bar Presentation & Cancellation Safety
 - `SecondBarPanel` increments a monotonic `presentationToken` on every `toggle()`, `hide()`, and `refreshCurrentScreen()`.

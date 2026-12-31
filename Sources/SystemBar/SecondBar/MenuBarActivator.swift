@@ -40,7 +40,16 @@ enum MenuBarActivator {
                 }
                 postClick(at: frame, id: id)
             case .unreachable(let reason):
-                activateOwningApp(of: item, reason: reason)
+                // Single-display notch fallback: invoke AXPress directly on the
+                // owning app's AXExtrasMenuBar status item so items trapped behind
+                // the notch still open their real menu/popover without mouse hit-testing.
+                let liveFrame = MenuBarScanner.liveFrame(for: item.id, controls: controls())
+                switch MenuBarAXResolver.press(item: item, liveFrame: liveFrame) {
+                case .pressed(let method):
+                    SystemBarLogger.log("Activated notched/hidden wid=\(item.id) via \(method)")
+                case .unavailable(let axReason):
+                    activateOwningApp(of: item, reason: "\(reason); \(axReason)")
+                }
             }
         }
     }

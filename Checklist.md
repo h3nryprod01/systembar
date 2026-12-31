@@ -1,4 +1,4 @@
-# SystemBar v2.0.2 Checklist
+# SystemBar v2.0.3 Checklist
 
 ## Phase 1 — Source Audit & Real Bug Discovery (v0.2.0)
 - [x] Read all 17 Swift source files, `Package.swift`, `scripts/bundle.sh`, `scripts/Info.plist`, `Casks/systembar.rb`
@@ -50,7 +50,19 @@
 - [ ] Manual QA (requires macOS 14/15 host): macOS 14 or 15 names and icons
 - [ ] Manual QA (non-default topologies): vertically stacked displays, auto-hidden menu bar, full-screen app, and Vietnamese/Japanese IME composition in search (core geometry/key logic unit-tested in `Tests/SystemBarTests`)
 
+## Phase 6 — v2.0.3 Single-Display & Chevron Rescue Fixes
+- [x] Add `MenuBarAXResolver.swift` + `AXFrameMatcher` (`AXExtrasMenuBar` real PID/name/icon resolution for macOS 26 single-display `Item-0` items — verified 16/16 resolved live!)
+- [x] Direct `AXPress` / `AXShowMenu` activation for `In Notch` items on single-display MacBooks (verified live opening real popovers for notch-trapped apps!)
+- [x] Fix in-process `resetControlPositions()` losing `Preferred Position` on macOS 26 (`autosaveName = nil` + release old item + `0.25s` teardown + `Double(1.0)` + `Visible = true`) — verified live from BOTH collapsed (guard trigger) and expanded (`clipped(136pt) -> safe(444pt)`) states!
+- [x] Add `CollapseGuardDecision` + same-screen `isChevronLeftOfDivider` guard (respects rescue budget & preserves collapse request), `AXChildSelector` (`children.count == 1` only), non-blocking instant Second Bar open (single AX sweep after panel appears), modal-menu window verification, inline **Rescue Chevron** pill (`.clipped` only), `applicationShouldHandleReopen` recovery, and `RunLoop.common` auto-collapse timers
+- [x] Fix Second Bar header double-counting `.notched` items in both `hidden` and `notch` pills
+- [x] Exclude generic `"System Item"` from `preferredCatalogScreen` scoring and sibling-display early exit
+- [x] Highlight `Reveal Divider` as a vivid orange `‹ / ›` badge, auto-bring divider out from behind the primary notch (`isDividerBlockedByNotch` + `safeDividerPreferredPosition` + **Bring Divider Right** button), and run modal alert via `RunLoop.main.perform`
+- [x] Add unit tests (`AXFrameMatcherTests`, `AXChildSelector`, `CollapseGuardDecision`, side-by-side `isChevronLeftOfDivider`, `testDividerBlockedByNotchAndSafeOffset`) — 52/52 passing
+- [x] Claude Opus review (`APPROVE` — 0 Critical, 0 Major)
+- [x] Apple Notarization + stapling + clean `SystemBar.zip` (`scripts/package-zip.sh`, 0 `._*`, verified post-unzip `codesign` / `stapler` / `spctl`), updated `Casks/systembar.rb` `sha256`, and published `v2.0.3` on GitHub Releases, `h3nryprod01/homebrew-systembar`, and `pocketdelta.fun`
+
 ## Release Backlog
 - [x] Update `Casks/systembar.rb` `sha256` for the notarized v2.0.2 zip
-- [x] Final Claude Opus review (`APPROVE` — 0 Critical, 0 Major)
-- [ ] v2.0.3 backlog: strip `._*` AppleDouble entries when zipping (`ditto --noextattr` / `COPYFILE_DISABLE=1`), exclude generic `"System Item"` from catalog score / sibling early-exit, add unit tests for `hitTest` / `scan()` enrichment / `preferredCatalogScreen`
+- [x] Final Claude Opus review for v2.0.2 (`APPROVE` — 0 Critical, 0 Major)
+- [x] v2.0.3 items moved to Phase 6 above (clean zip without `._*`, `"System Item"` score filter, AX & chevron guard unit tests)

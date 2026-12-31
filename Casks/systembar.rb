@@ -1,6 +1,6 @@
 cask "systembar" do
-  version "2.0.2"
-  sha256 "aa2fdd7903a21b8e5e10e092243225a35a96059db22a6d77945ece3dea83ba74"
+  version "2.0.3"
+  sha256 "4db89143078339bcdd18f013d98041ab9e7afd0531f3dd087bcae5a59b0eed4f"
 
   url "https://github.com/h3nryprod01/systembar/releases/download/v#{version}/SystemBar.zip"
   name "SystemBar"

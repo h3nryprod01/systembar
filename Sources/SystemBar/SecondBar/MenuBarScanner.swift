@@ -180,10 +180,56 @@ enum MenuBarScanner {
         )
     }
 
+    /// True when SystemBar's divider is clipped behind the primary display's notch.
+    static func isDividerBlockedByNotch(controls: ControlItemWindows) -> Bool {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return false }
+        let windows = fetchStatusWindows(controls: controls)
+        let isOnPrimary: (CGRect) -> Bool = {
+            MenuBarGeometry.isInStrip($0, of: primary.frame, barThickness: barThickness)
+        }
+        let listed = windows.filter { $0.role == .divider && isOnPrimary($0.frame) }
+        let ownFrame = controls.divider?.frame
+        let frame = ownFrame.flatMap { isOnPrimary($0) ? $0 : nil } ?? listed.first?.frame ?? ownFrame
+        return MenuBarGeometry.isDividerBlockedByNotch(
+            divider: frame,
+            isOnscreen: listed.isEmpty ? nil : listed.contains(where: \.isOnscreen),
+            screens: geometry(of: screens, windows: windows),
+            barThickness: barThickness
+        )
+    }
+
+    /// Preferred right-edge offset that puts `divider` clearly visible past the
+    /// primary display's notch (and to the left of `chevron`).
+    static func safeDividerPreferredPosition() -> Double {
+        let screens = NSScreen.screens
+        let windows = fetchStatusWindows(controls: ControlItemWindows())
+        return MenuBarGeometry.safeDividerPreferredPosition(primary: geometry(of: screens, windows: windows).first)
+    }
+
+    /// True when SystemBar's chevron currently sits to the left of its divider
+    /// on the same display's menu bar.
+    static func isChevronLeftOfDivider(controls: ControlItemWindows) -> Bool {
+        let screens = NSScreen.screens
+        let windows = fetchStatusWindows(controls: controls)
+        return MenuBarGeometry.isChevronLeftOfDivider(
+            chevron: controls.chevron?.frame,
+            divider: controls.divider?.frame,
+            screens: geometry(of: screens, windows: windows),
+            barThickness: barThickness
+        )
+    }
+
     /// Scan menu-bar status items for `screen` (or all screens if `nil`).
+    ///
+    /// Pass `resolveAXOwners: false` for lightweight pre-reveal snapshots or
+    /// initial instant-open renders so Accessibility IPC never stalls opening
+    /// Second Bar.
+    @MainActor
     static func scan(
         on screen: NSScreen? = nil,
         includeSystemItems: Bool = true,
+        resolveAXOwners: Bool = true,
         controls: ControlItemWindows
     ) -> [MenuBarItem] {
         let screens = NSScreen.screens
@@ -281,7 +327,7 @@ enum MenuBarScanner {
                         process: processInfo(sibWin.pid),
                         appName: installedAppName
                     )
-                    if sibID.bundleID != nil {
+                    if sibID.bundleID != nil && sibID.displayName != "System Item" {
                         items[i] = MenuBarItem(
                             id: items[i].id,
                             pid: sibWin.pid,
@@ -297,6 +343,45 @@ enum MenuBarScanner {
                         )
                         break
                     }
+                }
+            }
+        }
+
+        // macOS 26 single-display fallback: when Control Center only exposes
+        // generic "Item-0" titles (no bundle IDs on any display), resolve the
+        // real owning application via Accessibility (`AXExtrasMenuBar`).
+        if resolveAXOwners {
+            let unresolvedAXTargets: [(id: CGWindowID, frame: CGRect)] = items.compactMap { item in
+                guard item.bundleIdentifier == nil else { return nil }
+                return (item.id, item.frame)
+            }
+            if !unresolvedAXTargets.isEmpty {
+                let axOwners = MenuBarAXResolver.resolveOwners(for: unresolvedAXTargets)
+                for i in items.indices where items[i].bundleIdentifier == nil {
+                    guard let owner = axOwners[items[i].id] else { continue }
+                    let resolved = MenuBarIdentity.resolve(
+                        owner: owner.localizedName,
+                        name: items[i].windowName,
+                        width: items[i].frame.width,
+                        isRightmost: rightmostIDs.contains(items[i].id),
+                        namesAvailable: namesAvailable,
+                        hostsThirdParty: controlCenterHostsThirdParty,
+                        process: AppInfo(bundleID: owner.bundleIdentifier, name: owner.localizedName),
+                        appName: installedAppName
+                    )
+                    items[i] = MenuBarItem(
+                        id: items[i].id,
+                        pid: owner.pid,
+                        ownerName: owner.localizedName,
+                        windowName: items[i].windowName,
+                        bundleIdentifier: resolved.bundleID ?? owner.bundleIdentifier,
+                        displayName: resolved.displayName,
+                        frame: items[i].frame,
+                        currentPlacement: items[i].currentPlacement,
+                        currentIsOnscreen: items[i].currentIsOnscreen,
+                        isSystemItem: resolved.isSystem,
+                        badgePlacement: items[i].badgePlacement
+                    )
                 }
             }
         }
@@ -355,6 +440,11 @@ enum MenuBarScanner {
             }
         }
         return .unreachable(reason: reason)
+    }
+
+    /// Returns the latest Cocoa frame of a status window (e.g. after reveal).
+    static func liveFrame(for windowID: CGWindowID, controls: ControlItemWindows) -> CGRect? {
+        fetchStatusWindows(controls: controls).first(where: { $0.id == windowID })?.frame
     }
 
     // MARK: - Helpers

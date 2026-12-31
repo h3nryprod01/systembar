@@ -58,6 +58,12 @@ final class SecondBarState: ObservableObject {
         items.filter(\.isHiddenOrNotched).count
     }
 
+    /// Items strictly collapsed off-screen (excludes `.notched` so the header
+    /// doesn't double-count notched items under both "hidden" and "notch").
+    var collapsedHiddenCount: Int {
+        items.filter { $0.badgePlacement == .hidden }.count
+    }
+
     var notchedCount: Int {
         items.filter { $0.badgePlacement == .notched }.count
     }
@@ -99,6 +105,7 @@ struct SecondBarView: View {
     let onTap: (MenuBarItem) -> Void
     let onRefresh: () -> Void
     let onOpenSettings: () -> Void
+    let onRescueChevron: () -> Void
     let onSelectScreen: (Int) -> Void
     let onClose: () -> Void
     let onHoverChange: (Bool) -> Void
@@ -159,8 +166,8 @@ struct SecondBarView: View {
 
             HStack(spacing: 5) {
                 countPill("\(state.items.count) icons", fg: .white.opacity(0.90), bg: .white.opacity(0.13))
-                if state.hiddenCount > 0 {
-                    countPill("\(state.hiddenCount) hidden", fg: Color(red: 0.45, green: 0.88, blue: 1.0), bg: Color.cyan.opacity(0.22))
+                if state.collapsedHiddenCount > 0 {
+                    countPill("\(state.collapsedHiddenCount) hidden", fg: Color(red: 0.45, green: 0.88, blue: 1.0), bg: Color.cyan.opacity(0.22))
                 }
                 if state.notchedCount > 0 {
                     countPill("\(state.notchedCount) notch", fg: Color(red: 1.0, green: 0.72, blue: 0.30), bg: Color.orange.opacity(0.24))
@@ -187,6 +194,24 @@ struct SecondBarView: View {
             }
 
             HStack(spacing: 2) {
+                if case .clipped = state.notchClearance {
+                    Button(action: onRescueChevron) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.right.to.line")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("Rescue Chevron")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.35))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.orange.opacity(0.22)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Move SystemBar's chevron right of the notch")
+                    .padding(.trailing, 4)
+                }
+
                 Button(action: onRefresh) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 12, weight: .medium))
@@ -422,6 +447,11 @@ struct SecondBarView: View {
                 }
                 if active.isHiddenOrNotched, let ext = NSScreen.screens.dropFirst().first(where: { MenuBarScanner.notchGap(for: $0) == nil }) {
                     Text("· opens via \(ext.localizedName)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1)
+                } else if active.badgePlacement == .notched && MenuBarActivator.hasAccessibility {
+                    Text("· opens via Accessibility")
                         .font(.system(size: 10))
                         .foregroundStyle(.white.opacity(0.55))
                         .lineLimit(1)

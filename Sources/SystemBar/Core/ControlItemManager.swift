@@ -21,14 +21,15 @@ final class ControlItemManager {
         case secondBar, revealDivider, modalAlert, resetting
     }
 
-    private var chevron: NSStatusItem
-    private var divider: NSStatusItem
+    private var chevron: NSStatusItem?
+    private var divider: NSStatusItem?
 
     private lazy var secondBar = SecondBarPanel(
         controlWindows: { [weak self] in self?.controlWindows ?? ControlItemWindows() },
         onActivate: { [weak self] item in self?.activate(item) },
         revealAndStay: { [weak self] in self?.revealAndStay() },
         onOpenSettings: { [weak self] screen in self?.openSettings(on: screen) },
+        onRescueChevron: { [weak self] in self?.requestChevronReset() },
         onDismiss: { [weak self] keepRevealed in self?.handleSecondBarDismissed(keepRevealed: keepRevealed) }
     )
 
@@ -57,6 +58,7 @@ final class ControlItemManager {
     private var lastAutoRescueDate: Date?
     private var rescueCount = 0
     private var isRescuePending = false
+    private var pendingResetOpenSecondBar = false
     private var isMenuOpen = false
     private var screenConfiguration = ControlItemManager.currentScreenConfiguration()
 
@@ -75,10 +77,13 @@ final class ControlItemManager {
             ? false
             : Preferences.shared.startCollapsed
 
-        chevron = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        divider = NSStatusBar.system.statusItem(withLength: Self.expandedLength)
-        chevron.autosaveName = "SystemBar.chevron"
-        divider.autosaveName = "SystemBar.divider"
+        let initialChevron = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        initialChevron.autosaveName = "SystemBar.chevron"
+        chevron = initialChevron
+
+        let initialDivider = NSStatusBar.system.statusItem(withLength: Self.expandedLength)
+        initialDivider.autosaveName = "SystemBar.divider"
+        divider = initialDivider
     }
 
     func install() {
@@ -86,7 +91,7 @@ final class ControlItemManager {
         configureDivider()
 
         // Start expanded so macOS finishes restoring autosaved positions before collapsing.
-        divider.length = Self.expandedLength
+        divider?.length = Self.expandedLength
         updateChevronIcon()
 
         if isCollapsed {
@@ -140,7 +145,10 @@ final class ControlItemManager {
     /// SystemBar's own status-item windows, read straight from AppKit so finding
     /// them never depends on window names (withheld without Screen Recording).
     private var controlWindows: ControlItemWindows {
-        ControlItemWindows(chevron: Self.controlWindow(of: chevron), divider: Self.controlWindow(of: divider))
+        ControlItemWindows(
+            chevron: chevron.flatMap(Self.controlWindow(of:)),
+            divider: divider.flatMap(Self.controlWindow(of:))
+        )
     }
 
     private static func controlWindow(of item: NSStatusItem) -> ControlWindow? {
@@ -189,23 +197,74 @@ final class ControlItemManager {
     }
 
     /// Moves the chevron onto the rightmost safe slot of the main display once
-    /// the current event is finished: recreating a status item while its button
-    /// or menu is still handling a click is unsafe.
+    /// the current click, menu tracking, or mouse drag has finished: recreating
+    /// a status item inside its own action or while its menu is open is unsafe.
     private func scheduleAutoRescue() {
-        guard canAutoRescue, !isRescuePending else { return }
+        guard canAutoRescue, !isRescuePending, !pauseReasons.contains(.resetting) else { return }
+        scheduleSafeChevronReset(
+            delay: 0.3,
+            consumeBudget: true,
+            requireClippedOrLeftOfDivider: true,
+            openSecondBarAfter: false
+        )
+    }
+
+    private func scheduleSafeChevronReset(
+        delay: TimeInterval,
+        consumeBudget: Bool,
+        requireClippedOrLeftOfDivider: Bool,
+        openSecondBarAfter: Bool
+    ) {
+        if openSecondBarAfter { pendingResetOpenSecondBar = true }
+        if pauseReasons.contains(.resetting) { return }
+        guard !isRescuePending else { return }
         isRescuePending = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.isRescuePending = false
             // Main-queue blocks also run while a menu or drag is being tracked.
             guard !self.isMenuOpen, NSEvent.pressedMouseButtons == 0 else {
-                self.scheduleNotchDiagnosticsRefresh(delay: 1)
+                self.scheduleSafeChevronReset(
+                    delay: 0.35,
+                    consumeBudget: consumeBudget,
+                    requireClippedOrLeftOfDivider: requireClippedOrLeftOfDivider,
+                    openSecondBarAfter: false
+                )
                 return
             }
-            guard self.canAutoRescue, case .clipped? = self.measureNotchClearance() else { return }
-            self.rescueCount += 1
-            self.lastAutoRescueDate = Date()
-            SystemBarLogger.log("Auto-rescuing chevron from notch (attempt \(self.rescueCount)/\(Self.maxRescuesPerScreenConfiguration))")
+            if consumeBudget {
+                let abortRescue: () -> Void = {
+                    if self.isCollapsed { self.applyCollapsed() }
+                    let reopen = self.pendingResetOpenSecondBar
+                    self.pendingResetOpenSecondBar = false
+                    if reopen {
+                        if self.secondBar.isVisible {
+                            self.secondBar.bringToFront()
+                        } else {
+                            self.openSecondBar(anchor: NSScreen.screens.first)
+                        }
+                    }
+                }
+                guard self.canAutoRescue else {
+                    abortRescue()
+                    return
+                }
+                if requireClippedOrLeftOfDivider {
+                    let isLeft = MenuBarScanner.isChevronLeftOfDivider(controls: self.controlWindows)
+                    let isClipped: Bool = {
+                        if case .clipped? = self.measureNotchClearance() { return true }
+                        return false
+                    }()
+                    guard isLeft || isClipped else {
+                        abortRescue()
+                        return
+                    }
+                }
+                self.rescueCount += 1
+                self.lastAutoRescueDate = Date()
+                SystemBarLogger.log("Auto-rescuing chevron from notch (attempt \(self.rescueCount)/\(Self.maxRescuesPerScreenConfiguration))")
+            }
             self.resetControlPositions()
         }
     }
@@ -225,15 +284,50 @@ final class ControlItemManager {
     }
 
     /// User-initiated move, deferred until the menu or button action that
-    /// triggered it has returned.
+    /// triggered it has returned and no menu/drag is active.
     @objc private func requestChevronReset() {
-        DispatchQueue.main.async { [weak self] in self?.resetControlPositions() }
+        scheduleSafeChevronReset(
+            delay: 0.05,
+            consumeBudget: false,
+            requireClippedOrLeftOfDivider: false,
+            openSecondBarAfter: false
+        )
+    }
+
+    /// Invoked when the user reopens SystemBar from Spotlight/Finder/Dock while
+    /// it is already running — guarantees they can always recover a notch-hidden
+    /// chevron or summon Second Bar without closing an already-open panel or
+    /// snapshotting mid-reset.
+    func handleReopen() {
+        if pauseReasons.contains(.resetting) || isRescuePending {
+            pendingResetOpenSecondBar = true
+            return
+        }
+        let needsRescue: Bool = {
+            if case .clipped = notchDiagnostics { return true }
+            return MenuBarScanner.isChevronLeftOfDivider(controls: controlWindows)
+        }()
+
+        if needsRescue {
+            scheduleSafeChevronReset(
+                delay: 0.05,
+                consumeBudget: false,
+                requireClippedOrLeftOfDivider: false,
+                openSecondBarAfter: true
+            )
+            return
+        }
+        if secondBar.isVisible {
+            secondBar.bringToFront()
+        } else {
+            openSecondBar(anchor: NSScreen.screens.first)
+        }
     }
 
     func primaryAction(event: NSEvent? = nil) {
         switch Preferences.shared.primaryClickAction {
         case .openSecondBar:
-            openSecondBar(anchor: event?.window?.screen ?? chevron.button?.window?.screen)
+            openSecondBar(anchor: event?.window?.screen ?? chevron?.button?.window?.screen)
         case .toggleMenuBar:
             toggle(event: event)
         }
@@ -262,17 +356,23 @@ final class ControlItemManager {
         if let prefsObserver { NotificationCenter.default.removeObserver(prefsObserver); self.prefsObserver = nil }
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver); self.screenObserver = nil }
         hotkey.unregister()
-        divider.length = Self.expandedLength
+        divider?.length = Self.expandedLength
         isCollapsed = false
         updateChevronIcon()
     }
 
     private func setCollapsed(_ collapsed: Bool, scheduleTimer: Bool) {
         isCollapsed = collapsed
+        // While resetting the chevron, only record the desired state; the reset
+        // completion block applies it safely through `applyCollapsed()`'s guard.
+        if pauseReasons.contains(.resetting) {
+            updateChevronIcon()
+            return
+        }
         if collapsed {
             applyCollapsed()
         } else {
-            divider.length = Self.expandedLength
+            divider?.length = Self.expandedLength
             updateChevronIcon()
         }
         if scheduleTimer {
@@ -289,7 +389,7 @@ final class ControlItemManager {
         }
         // Prefer the actual window where the click arrived; fall back to the
         // chevron's window screen only when triggered programmatically.
-        guard let targetScreen = event?.window?.screen ?? chevron.button?.window?.screen else {
+        guard let targetScreen = event?.window?.screen ?? chevron?.button?.window?.screen else {
             return false
         }
         return targetScreen != mainScreen
@@ -341,20 +441,29 @@ final class ControlItemManager {
         rehideTimer = nil
     }
 
-    private func scheduleAutoRehide() {
+    private func scheduleAutoRehide(overrideDelay: TimeInterval? = nil) {
         invalidateAutoRehide()
         let seconds = Preferences.shared.autoRehideSeconds
         guard seconds > 0, !isCollapsed, pauseReasons.isEmpty, !secondBar.isVisible else { return }
-        rehideTimer = Timer.scheduledTimer(
-            withTimeInterval: TimeInterval(seconds),
+        let delay = overrideDelay ?? TimeInterval(seconds)
+        let timer = Timer(
+            timeInterval: delay,
             repeats: false
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.pauseReasons.isEmpty, !self.secondBar.isVisible else { return }
+                guard let self, self.pauseReasons.isEmpty, !self.secondBar.isVisible, !self.isCollapsed else { return }
+                // Don't collapse (or trigger a chevron reset) while a menu or mouse drag is active.
+                guard !self.isMenuOpen, NSEvent.pressedMouseButtons == 0 else {
+                    self.scheduleAutoRehide(overrideDelay: 1.0)
+                    return
+                }
+                SystemBarLogger.log("Auto-collapsing menu bar after \(seconds)s")
                 self.collapse()
                 self.scheduleNotchDiagnosticsRefresh(delay: 0.45)
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        rehideTimer = timer
     }
 
     @objc func openSecondBar(anchor: NSScreen? = nil) {
@@ -364,7 +473,7 @@ final class ControlItemManager {
         }
         // Second Bar also opens without Screen Recording: app icons on macOS
         // 14/15, generic tiles on macOS 26, plus an inline Enable button.
-        secondBar.toggle(anchor: anchor ?? chevron.button?.window?.screen ?? NSScreen.screens.first)
+        secondBar.toggle(anchor: anchor ?? chevron?.button?.window?.screen ?? NSScreen.screens.first)
     }
 
     /// Reveal the real bar and pause auto-rehide while Second Bar is open so
@@ -381,7 +490,11 @@ final class ControlItemManager {
     /// otherwise) until auto-rehide kicks in.
     private func handleSecondBarDismissed(keepRevealed: Bool) {
         pauseReasons.remove(.secondBar)
-        let shouldRestore = wasCollapsedBeforeSecondBar == true && !keepRevealed && pauseReasons.isEmpty
+        // Allow restoring a collapsed bar even if a chevron reset is currently
+        // in progress (`collapse()` records `isCollapsed = true` and defers
+        // expanding the divider until the reset completes).
+        let canRestore = pauseReasons.isSubset(of: [.resetting])
+        let shouldRestore = wasCollapsedBeforeSecondBar == true && !keepRevealed && canRestore
         wasCollapsedBeforeSecondBar = nil
         if shouldRestore {
             collapse()
@@ -405,53 +518,75 @@ final class ControlItemManager {
     /// (keeping the user's `divider` position intact so their hidden/pinned
     /// arrangement isn't lost!).
     ///
-    /// Never call this from a menu or button action; use `requestChevronReset()`.
+    /// Never call this synchronously from a menu or button action; always go
+    /// through `scheduleSafeChevronReset(...)`.
     private func resetControlPositions() {
+        guard !pauseReasons.contains(.resetting) else { return }
         SystemBarLogger.log("Moving chevron to rightmost notch-safe slot (preserving divider)")
-        let wasCollapsed = isCollapsed
         pauseReasons.insert(.resetting)
         invalidateAutoRehide()
 
         // 1) Expand divider first so the recreated chevron never spawns left of
         // a 5000pt collapsed divider.
-        divider.length = Self.expandedLength
+        divider?.length = Self.expandedLength
 
-        // 2) Remove old chevron FIRST because `removeStatusItem` clears its
-        // saved `Preferred Position` key in UserDefaults.
-        NSStatusBar.system.removeStatusItem(chevron)
+        // 2) Clear autosaveName and fully release the old status item BEFORE
+        // writing Preferred Position: otherwise its deinit/teardown deletes
+        // our freshly written key in UserDefaults on macOS 26.
+        if let old = chevron {
+            old.autosaveName = nil
+            old.isVisible = false
+            NSStatusBar.system.removeStatusItem(old)
+            chevron = nil
+        }
 
-        // 3) Set `Preferred Position = 1` AFTER removal and BEFORE assigning
-        // `autosaveName`, so macOS anchors chevron beside Control Center / Clock.
-        Preferences.shared.prioritizeChevronRightmost()
-        UserDefaults.standard.synchronize()
+        // 3) Wait briefly for Control Center to finish tearing down the old slot,
+        // then write Preferred Position = 1.0 and create the new chevron.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            Preferences.shared.prioritizeChevronRightmost()
+            UserDefaults.standard.synchronize()
 
-        // 4) Recreate chevron; macOS reads the new preferred position immediately.
-        chevron = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        chevron.autosaveName = "SystemBar.chevron"
-        configureChevron()
+            let fresh = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            fresh.autosaveName = "SystemBar.chevron"
+            fresh.isVisible = true
+            self.chevron = fresh
+            self.configureChevron()
+            self.updateChevronIcon()
 
-        updateChevronIcon()
-
-        if wasCollapsed {
-            // Stay paused until re-collapsed so the expanded bar isn't sampled.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            // Give macOS time to place the recreated status item before sampling
+            // or re-collapsing.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
                 guard let self else { return }
                 self.pauseReasons.remove(.resetting)
-                if self.isCollapsed { self.applyCollapsed() }
+                if let frame = self.controlWindows.chevron?.frame {
+                    SystemBarLogger.log("Chevron repositioned to x=\(Int(frame.minX.rounded()))")
+                }
+                // Honor whatever collapse state is requested now (including a
+                // toggle pressed mid-reset) through `applyCollapsed()`'s guard.
+                if self.isCollapsed {
+                    self.applyCollapsed()
+                }
                 self.scheduleAutoRehide()
                 self.scheduleNotchDiagnosticsRefresh(delay: 0.45)
+
+                let shouldOpenSecondBar = self.pendingResetOpenSecondBar
+                self.pendingResetOpenSecondBar = false
+                if shouldOpenSecondBar {
+                    if self.secondBar.isVisible {
+                        self.secondBar.bringToFront()
+                    } else {
+                        self.openSecondBar(anchor: NSScreen.screens.first)
+                    }
+                }
             }
-        } else {
-            pauseReasons.remove(.resetting)
-            scheduleAutoRehide()
-            scheduleNotchDiagnosticsRefresh(delay: 0.7)
         }
     }
 
     // MARK: - Configuration
 
     private func configureChevron() {
-        guard let button = chevron.button else { return }
+        guard let button = chevron?.button else { return }
         button.imagePosition = .imageOnly
         button.target = self
         button.action = #selector(chevronClicked(_:))
@@ -461,7 +596,7 @@ final class ControlItemManager {
     }
 
     private func updateChevronIcon() {
-        guard let button = chevron.button else { return }
+        guard let button = chevron?.button else { return }
         let showWarning: Bool
         if case .clipped = notchDiagnostics {
             showWarning = true
@@ -471,17 +606,57 @@ final class ControlItemManager {
         button.image = Icons.chevron(collapsed: isCollapsed, warning: showWarning)
     }
 
-    private func configureDivider() {
-        guard let button = divider.button else { return }
-        button.image = Icons.divider(highlighted: false)
-        button.appearsDisabled = true
+    private func configureDivider(highlighted: Bool = false) {
+        guard let button = divider?.button else { return }
+        button.image = Icons.divider(highlighted: highlighted)
+        button.appearsDisabled = !highlighted
         button.toolTip = "SystemBar divider — ⌘-drag icons to the LEFT to hide them"
     }
 
     private func applyCollapsed() {
-        let screen = divider.button?.window?.screen ?? NSScreen.screens.first
-        divider.length = Self.collapsedLength(for: screen)
-        updateChevronIcon()
+        let decision = CollapseGuardDecision.evaluate(
+            isResetting: pauseReasons.contains(.resetting),
+            chevronExists: chevron != nil && divider != nil,
+            chevronLeftOfDivider: MenuBarScanner.isChevronLeftOfDivider(controls: controlWindows),
+            canAutoRescue: canAutoRescue
+        )
+        switch decision {
+        case .deferUntilResetCompletes:
+            updateChevronIcon()
+            return
+        case .rescueAndKeepRequestedCollapse:
+            // Preserve `isCollapsed = true` so the user's collapse completes
+            // once the chevron moves right of the divider. Always defer through
+            // `scheduleSafeChevronReset` so we never destroy the chevron inside
+            // its own click handler or while a menu/drag is active.
+            SystemBarLogger.log(
+                "Skipping collapse: chevron is left of divider; scheduling safe auto-rescue",
+                level: "WARN"
+            )
+            divider?.length = Self.expandedLength
+            updateChevronIcon()
+            scheduleSafeChevronReset(
+                delay: 0.15,
+                consumeBudget: true,
+                requireClippedOrLeftOfDivider: true,
+                openSecondBarAfter: false
+            )
+            return
+        case .abortAndStayExpanded:
+            SystemBarLogger.log(
+                "Skipping collapse: chevron is left of divider and rescue budget exhausted",
+                level: "WARN"
+            )
+            divider?.length = Self.expandedLength
+            isCollapsed = false
+            invalidateAutoRehide()
+            updateChevronIcon()
+            return
+        case .collapse:
+            let screen = divider?.button?.window?.screen ?? NSScreen.screens.first
+            divider?.length = Self.collapsedLength(for: screen)
+            updateChevronIcon()
+        }
     }
 
     // MARK: - Events
@@ -564,6 +739,7 @@ final class ControlItemManager {
             keyEquivalent: "q"
         ))
 
+        guard let chevron else { return }
         isMenuOpen = true
         chevron.menu = menu
         chevron.button?.performClick(nil)
@@ -589,15 +765,15 @@ final class ControlItemManager {
     }
 
     @objc private func openSecondBarMenu() {
-        openSecondBar(anchor: NSApp.currentEvent?.window?.screen ?? chevron.button?.window?.screen)
+        openSecondBar(anchor: NSApp.currentEvent?.window?.screen ?? chevron?.button?.window?.screen)
     }
 
     @objc private func openSettingsMenu() {
-        openSettings(on: NSApp.currentEvent?.window?.screen ?? chevron.button?.window?.screen)
+        openSettings(on: NSApp.currentEvent?.window?.screen ?? chevron?.button?.window?.screen)
     }
 
     @objc private func showOnboardingMenu() {
-        showOnboarding(on: NSApp.currentEvent?.window?.screen ?? chevron.button?.window?.screen)
+        showOnboarding(on: NSApp.currentEvent?.window?.screen ?? chevron?.button?.window?.screen)
     }
 
     private func openSettings(on screen: NSScreen? = nil) {
@@ -610,34 +786,117 @@ final class ControlItemManager {
 
     /// Keeps the bar expanded AND divider wide/highlighted for the entire time
     /// the instruction sheet is open, pausing auto-rehide until Done is clicked.
+    /// If the divider is hidden behind the primary MacBook notch, automatically
+    /// brings it into a visible notch-safe slot so it can be ⌘-dragged.
     @objc private func revealDivider() {
+        guard !pauseReasons.contains(.revealDivider), !pauseReasons.contains(.resetting) else { return }
+        let wasCollapsed = isCollapsed
         pauseReasons.insert(.revealDivider)
         invalidateAutoRehide()
         setCollapsed(false, scheduleTimer: false)
 
-        divider.length = 44
-        divider.button?.image = Icons.divider(highlighted: true)
-        divider.button?.appearsDisabled = false
+        let proceed: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            if MenuBarScanner.isDividerBlockedByNotch(controls: self.controlWindows) {
+                SystemBarLogger.log("Divider is behind the primary notch — bringing it into view before rearranging")
+                self.repositionDividerIntoView(highlighted: true) { [weak self] in
+                    guard let self else { return }
+                    let visibleNow = !MenuBarScanner.isDividerBlockedByNotch(controls: self.controlWindows)
+                    self.presentRevealDividerAlert(showRescuedNote: visibleNow)
+                }
+            } else {
+                self.divider?.length = 46
+                self.configureDivider(highlighted: true)
+                self.presentRevealDividerAlert(showRescuedNote: false)
+            }
+        }
 
-        let alert = NSAlert()
-        alert.messageText = "Rearrange your menu bar icons"
-        alert.informativeText = """
-        The divider is now a wide highlighted icon in the menu bar.
+        if wasCollapsed {
+            // Schedule on RunLoop.main (not a DispatchQueue.main block) so
+            // `alert.runModal()` never stalls queued GCD/MainActor work.
+            let timer = Timer(timeInterval: 0.25, repeats: false) { _ in
+                Task { @MainActor in proceed() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+        } else {
+            proceed()
+        }
+    }
 
-        Hold ⌘ and drag it left or right past the icons you want to hide. \
-        Everything to the LEFT of it hides when you collapse.
+    private func presentRevealDividerAlert(showRescuedNote: Bool) {
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                let alert = NSAlert()
+                alert.messageText = "Rearrange your menu bar icons"
+                let rescuedNote = showRescuedNote
+                    ? "SystemBar moved the divider into a visible slot past the notch so you can grab it.\n\n"
+                    : ""
+                alert.informativeText = """
+                \(rescuedNote)The divider is now highlighted as an orange ‹ / › badge in the menu bar.
 
-        Auto-collapse is paused while this window is open — click Done when finished.
-        """
-        alert.addButton(withTitle: "Done")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+                Hold ⌘ and drag it left or right past the icons you want to hide. \
+                Everything to the LEFT of it hides when you collapse.
 
-        divider.length = Self.expandedLength
-        divider.button?.image = Icons.divider(highlighted: false)
-        divider.button?.appearsDisabled = true
-        pauseReasons.remove(.revealDivider)
-        scheduleAutoRehide()
+                Auto-collapse is paused while this window is open — click Done when finished.
+                """
+                alert.addButton(withTitle: "Done")
+                alert.addButton(withTitle: "Bring Divider Right (Past Notch)")
+                NSApp.activate(ignoringOtherApps: true)
+                let response = alert.runModal()
+
+                if response == .alertSecondButtonReturn {
+                    self.repositionDividerIntoView(highlighted: true) { [weak self] in
+                        guard let self else { return }
+                        let visibleNow = !MenuBarScanner.isDividerBlockedByNotch(controls: self.controlWindows)
+                        self.presentRevealDividerAlert(showRescuedNote: visibleNow)
+                    }
+                    return
+                }
+
+                self.divider?.length = Self.expandedLength
+                self.configureDivider(highlighted: false)
+                self.pauseReasons.remove(.revealDivider)
+                if self.isCollapsed {
+                    self.applyCollapsed()
+                }
+                self.scheduleAutoRehide()
+            }
+        }
+    }
+
+    /// Cleanly releases and recreates `divider` at a visible notch-safe offset
+    /// on the primary display (preserving `chevron` at the rightmost slot).
+    private func repositionDividerIntoView(highlighted: Bool, completion: @escaping @MainActor () -> Void) {
+        let offset = MenuBarScanner.safeDividerPreferredPosition()
+        SystemBarLogger.log("Moving divider into notch-safe view (offset=\(Int(offset)))")
+
+        if let old = divider {
+            old.autosaveName = nil
+            old.isVisible = false
+            NSStatusBar.system.removeStatusItem(old)
+            divider = nil
+        }
+
+        let recreateTimer = Timer(timeInterval: 0.25, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                Preferences.shared.setDividerPreferredPosition(offset)
+                UserDefaults.standard.synchronize()
+
+                let fresh = NSStatusBar.system.statusItem(withLength: highlighted ? 46 : Self.expandedLength)
+                fresh.autosaveName = "SystemBar.divider"
+                fresh.isVisible = true
+                self.divider = fresh
+                self.configureDivider(highlighted: highlighted)
+
+                let finishTimer = Timer(timeInterval: 0.35, repeats: false) { _ in
+                    Task { @MainActor in completion() }
+                }
+                RunLoop.main.add(finishTimer, forMode: .common)
+            }
+        }
+        RunLoop.main.add(recreateTimer, forMode: .common)
     }
 
     @objc private func quit() {

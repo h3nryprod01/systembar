@@ -18,6 +18,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        controlItems?.handleReopen()
+        return true
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         SystemBarLogger.log("SystemBar shutting down — revealing menu bar items")
         controlItems?.prepareForTermination()

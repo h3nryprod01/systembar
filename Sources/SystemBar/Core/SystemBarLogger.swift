@@ -30,7 +30,7 @@ enum SystemBarLogger {
     }
 
     static var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.2"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.3"
     }
 
     static func log(_ message: String, level: String = "INFO") {

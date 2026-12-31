@@ -30,6 +30,7 @@ final class SecondBarPanel {
     private let onActivate: (MenuBarItem) -> Void
     private let revealAndStay: () -> Void
     private let onOpenSettings: (NSScreen?) -> Void
+    private let onRescueChevron: () -> Void
     private let onDismiss: (_ keepRevealed: Bool) -> Void
 
     init(
@@ -37,16 +38,22 @@ final class SecondBarPanel {
         onActivate: @escaping (MenuBarItem) -> Void,
         revealAndStay: @escaping () -> Void,
         onOpenSettings: @escaping (NSScreen?) -> Void,
+        onRescueChevron: @escaping () -> Void,
         onDismiss: @escaping (_ keepRevealed: Bool) -> Void
     ) {
         self.controlWindows = controlWindows
         self.onActivate = onActivate
         self.revealAndStay = revealAndStay
         self.onOpenSettings = onOpenSettings
+        self.onRescueChevron = onRescueChevron
         self.onDismiss = onDismiss
     }
 
     var isVisible: Bool { panel != nil }
+
+    func bringToFront() {
+        panel?.makeKeyAndOrderFront(nil)
+    }
 
     func toggle(anchor screen: NSScreen?) {
         if isVisible || isPresenting {
@@ -69,8 +76,11 @@ final class SecondBarPanel {
 
         // Snapshot placements on EVERY display BEFORE revealing so hidden/notched
         // badges reflect the real collapsed state for the whole session, even
-        // after switching displays or toggling system items.
-        preRevealPlacements = PlacementSnapshot(MenuBarScanner.scan(controls: controlWindows()))
+        // after switching displays or toggling system items. Skip AX IPC here
+        // since the snapshot only needs window IDs and placements.
+        preRevealPlacements = PlacementSnapshot(
+            MenuBarScanner.scan(resolveAXOwners: false, controls: controlWindows())
+        )
 
         // Pick the screen with the most resolved app names (ties prefer a
         // non-notched display for full live icon captures). Handles macOS 26
@@ -88,8 +98,9 @@ final class SecondBarPanel {
         state.notchClearance = MenuBarScanner.chevronNotchClearance(controls: controlWindows())
         state.isLoading = true
 
-        // Show panel IMMEDIATELY with names + app icons (no 800ms lag!).
-        state.items = scan(on: initialScreen)
+        // Show panel IMMEDIATELY without blocking on AX IPC or SCK capture,
+        // then run one AX + live capture pass right after the panel appears.
+        state.items = scan(on: initialScreen, resolveAXOwners: false)
         state.images = [:]
         state.stripBackedIDs = []
         state.clampSelection()
@@ -127,6 +138,10 @@ final class SecondBarPanel {
                     let screen = self?.panel?.screen
                     self?.hide()
                     self?.onOpenSettings(screen)
+                },
+                onRescueChevron: { [weak self] in
+                    self?.hide()
+                    self?.onRescueChevron()
                 },
                 onSelectScreen: { [weak self] index in
                     Task { await self?.switchToScreen(index: index) }
@@ -207,10 +222,14 @@ final class SecondBarPanel {
         guard screens.count > 1 else { return screens.first }
         let controls = controlWindows()
         return screens.max { a, b in
-            let aItems = MenuBarScanner.scan(on: a, controls: controls)
-            let bItems = MenuBarScanner.scan(on: b, controls: controls)
-            let aNamed = aItems.filter { $0.bundleIdentifier != nil }.count
-            let bNamed = bItems.filter { $0.bundleIdentifier != nil }.count
+            let aItems = MenuBarScanner.scan(on: a, resolveAXOwners: false, controls: controls)
+            let bItems = MenuBarScanner.scan(on: b, resolveAXOwners: false, controls: controls)
+            let aNamed = aItems.filter {
+                $0.bundleIdentifier != nil && $0.displayName != "System Item" && $0.displayName != "Menu Bar Item"
+            }.count
+            let bNamed = bItems.filter {
+                $0.bundleIdentifier != nil && $0.displayName != "System Item" && $0.displayName != "Menu Bar Item"
+            }.count
             if aNamed != bNamed { return aNamed < bNamed }
             let aUnnotched = MenuBarScanner.notchGap(for: a) == nil
             let bUnnotched = MenuBarScanner.notchGap(for: b) == nil
@@ -262,10 +281,11 @@ final class SecondBarPanel {
 
     /// Live scan of `screen`, badged with the pre-reveal placements so revealing
     /// the bar never flips Hidden items to Visible or In Notch.
-    private func scan(on screen: NSScreen?) -> [MenuBarItem] {
+    private func scan(on screen: NSScreen?, resolveAXOwners: Bool = true) -> [MenuBarItem] {
         preRevealPlacements.badging(MenuBarScanner.scan(
             on: screen,
             includeSystemItems: Preferences.shared.showSystemItemsInSecondBar,
+            resolveAXOwners: resolveAXOwners,
             controls: controlWindows()
         ))
     }
@@ -284,8 +304,8 @@ final class SecondBarPanel {
         guard panel != nil, !isHovering else { return }
         let seconds = Preferences.shared.autoRehideSeconds
         guard seconds > 0 else { return }
-        autoHideTimer = Timer.scheduledTimer(
-            withTimeInterval: TimeInterval(seconds),
+        let timer = Timer(
+            timeInterval: TimeInterval(seconds),
             repeats: false
         ) { [weak self] _ in
             Task { @MainActor in
@@ -297,6 +317,8 @@ final class SecondBarPanel {
                 self.hide()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        autoHideTimer = timer
     }
 
     private func hidePanelOnly() {

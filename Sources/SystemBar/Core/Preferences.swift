@@ -46,6 +46,9 @@ final class Preferences {
         static let suppressExternalDisplayHint = "SystemBar.suppressExternalDisplayHint"
         static let autoRescueFromNotch = "SystemBar.autoRescueFromNotch"
         static let chevronPosition = "NSStatusItem Preferred Position SystemBar.chevron"
+        static let chevronVisible = "NSStatusItem Visible SystemBar.chevron"
+        static let dividerPosition = "NSStatusItem Preferred Position SystemBar.divider"
+        static let dividerVisible = "NSStatusItem Visible SystemBar.divider"
     }
 
     /// Captured ONCE during initialization so repeated reads never consume the
@@ -122,14 +125,23 @@ final class Preferences {
     /// Places `chevron` as far right as macOS permits among third-party status
     /// items (while preserving the user's `divider` position!).
     func prioritizeChevronRightmost() {
-        defaults.set(1, forKey: Key.chevronPosition)
+        defaults.set(Double(1.0), forKey: Key.chevronPosition)
+        defaults.set(true, forKey: Key.chevronVisible)
+    }
+
+    /// Moves `divider` to a visible offset from the right edge of the menu bar
+    /// (used when Reveal Divider finds the divider hidden behind the MacBook notch).
+    func setDividerPreferredPosition(_ offset: Double) {
+        defaults.set(offset, forKey: Key.dividerPosition)
+        defaults.set(true, forKey: Key.dividerVisible)
     }
 
     /// Ensures first-launch users get the chevron on the rightmost safe slot
     /// right away instead of risking spawning behind the notch.
     func ensureInitialChevronPlacement() {
         if defaults.object(forKey: Key.chevronPosition) == nil {
-            defaults.set(1, forKey: Key.chevronPosition)
+            defaults.set(Double(1.0), forKey: Key.chevronPosition)
+            defaults.set(true, forKey: Key.chevronVisible)
         }
     }
 }

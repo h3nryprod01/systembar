@@ -136,4 +136,96 @@ final class MenuBarGeometryTests: XCTestCase {
         }
         XCTAssertEqual(clearance(match?.frame, screens: screens), .safe(clearance: 440))
     }
+
+    func testChevronLeftOfDividerDetection() {
+        let primary = notched()
+        let rightExternal = external(x: 1512, y: 982 - 1080) // top-aligned side-by-side!
+        let aboveExternal = external(x: 0, y: 982)
+        let screens = [primary, rightExternal, aboveExternal]
+
+        let divider = item(x: 850, on: primary, width: 20)
+        let leftChevron = item(x: 494, on: primary, width: 32)
+        let rightChevron = item(x: 1293, on: primary, width: 32)
+        let rightDisplayDivider = item(x: 2000, on: rightExternal, width: 20)
+        let aboveChevron = item(x: 494, on: aboveExternal, width: 32)
+
+        XCTAssertTrue(MenuBarGeometry.isChevronLeftOfDivider(
+            chevron: leftChevron, divider: divider, screens: screens, barThickness: 33
+        ))
+        XCTAssertFalse(MenuBarGeometry.isChevronLeftOfDivider(
+            chevron: rightChevron, divider: divider, screens: screens, barThickness: 33
+        ))
+        // Side-by-side displays with aligned tops: chevron on primary (x=1293)
+        // must NOT be treated as left of a divider on the right external display (x=2000)!
+        XCTAssertFalse(MenuBarGeometry.isChevronLeftOfDivider(
+            chevron: rightChevron, divider: rightDisplayDivider, screens: screens, barThickness: 33
+        ))
+        XCTAssertFalse(MenuBarGeometry.isChevronLeftOfDivider(
+            chevron: aboveChevron, divider: divider, screens: screens, barThickness: 33
+        ))
+        XCTAssertFalse(MenuBarGeometry.isChevronLeftOfDivider(
+            chevron: nil, divider: divider, screens: screens, barThickness: 33
+        ))
+    }
+
+    func testCollapseGuardStateMachine() {
+        XCTAssertEqual(
+            CollapseGuardDecision.evaluate(
+                isResetting: true, chevronExists: true, chevronLeftOfDivider: false, canAutoRescue: true
+            ),
+            .deferUntilResetCompletes
+        )
+        XCTAssertEqual(
+            CollapseGuardDecision.evaluate(
+                isResetting: false, chevronExists: false, chevronLeftOfDivider: false, canAutoRescue: true
+            ),
+            .deferUntilResetCompletes
+        )
+        XCTAssertEqual(
+            CollapseGuardDecision.evaluate(
+                isResetting: false, chevronExists: true, chevronLeftOfDivider: true, canAutoRescue: true
+            ),
+            .rescueAndKeepRequestedCollapse
+        )
+        XCTAssertEqual(
+            CollapseGuardDecision.evaluate(
+                isResetting: false, chevronExists: true, chevronLeftOfDivider: true, canAutoRescue: false
+            ),
+            .abortAndStayExpanded
+        )
+        XCTAssertEqual(
+            CollapseGuardDecision.evaluate(
+                isResetting: false, chevronExists: true, chevronLeftOfDivider: false, canAutoRescue: false
+            ),
+            .collapse
+        )
+    }
+
+    func testDividerBlockedByNotchAndSafeOffset() {
+        let primary = notched()
+        let screens = [primary]
+
+        // Divider right inside/left of notch edge (850) -> blocked!
+        XCTAssertTrue(MenuBarGeometry.isDividerBlockedByNotch(
+            divider: item(x: 817, on: primary, width: 20), isOnscreen: false, screens: screens, barThickness: 33
+        ))
+        // Divider suppressed by macOS while bar is visible -> blocked!
+        XCTAssertTrue(MenuBarGeometry.isDividerBlockedByNotch(
+            divider: item(x: 920, on: primary, width: 20), isOnscreen: false, screens: screens, barThickness: 33
+        ))
+        // Divider clearly visible right of notch -> not blocked!
+        XCTAssertFalse(MenuBarGeometry.isDividerBlockedByNotch(
+            divider: item(x: 1150, on: primary, width: 20), isOnscreen: true, screens: screens, barThickness: 33
+        ))
+        // Non-notched display -> never blocked.
+        let ext = external(x: 0, y: 0)
+        XCTAssertFalse(MenuBarGeometry.isDividerBlockedByNotch(
+            divider: item(x: 500, on: ext, width: 20), isOnscreen: false, screens: [ext], barThickness: 33
+        ))
+
+        // Safe offset on 1512pt notched screen (right span = 662pt -> ~298pt from right edge)
+        let offset = MenuBarGeometry.safeDividerPreferredPosition(primary: primary)
+        XCTAssertGreaterThanOrEqual(offset, 120)
+        XCTAssertLessThanOrEqual(offset, 320)
+    }
 }

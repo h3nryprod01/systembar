@@ -18,9 +18,39 @@ enum Icons {
     }
 
     static func divider(highlighted: Bool = false) -> NSImage? {
-        let name = highlighted ? "arrow.left.and.right.circle.fill" : "line.diagonal"
-        let config = NSImage.SymbolConfiguration(pointSize: highlighted ? 13 : 12, weight: highlighted ? .semibold : .medium)
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: "SystemBar divider")?
+        if highlighted {
+            // Keep the familiar `/` slash inside a vivid non-template orange
+            // pill so it stands out immediately from monochrome app icons on
+            // any wallpaper during Reveal Divider.
+            let size = NSSize(width: 40, height: 18)
+            let image = NSImage(size: size, flipped: false) { rect in
+                let pill = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+                NSColor.systemOrange.setFill()
+                pill.fill()
+                NSColor.white.withAlphaComponent(0.45).setStroke()
+                pill.lineWidth = 0.8
+                pill.stroke()
+
+                let label = "‹ / ›" as NSString
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 12, weight: .bold),
+                    .foregroundColor: NSColor.white
+                ]
+                let textSize = label.size(withAttributes: attrs)
+                let origin = NSPoint(
+                    x: (rect.width - textSize.width) / 2,
+                    y: (rect.height - textSize.height) / 2 + 0.5
+                )
+                label.draw(at: origin, withAttributes: attrs)
+                return true
+            }
+            image.isTemplate = false
+            image.accessibilityDescription = "SystemBar divider (highlighted)"
+            return image
+        }
+
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        let image = NSImage(systemSymbolName: "line.diagonal", accessibilityDescription: "SystemBar divider")?
             .withSymbolConfiguration(config)
         image?.isTemplate = true
         return image

@@ -4,16 +4,24 @@
   <img src="docs/images/hero.svg" alt="SystemBar" width="100%">
 </p>
 
-A tidy, transparent menu-bar manager for macOS — **v2.0.2**, built for macOS 26 (Tahoe), notched MacBooks, and multi-display setups.
+A tidy, transparent menu-bar manager for macOS — **v2.0.3**, built for macOS 26 (Tahoe), notched MacBooks, and multi-display setups.
 
 ![Platform](https://img.shields.io/badge/macOS-14%2B-blue?style=flat-square)
 ![Arch](https://img.shields.io/badge/Apple%20Silicon-arm64-blue?style=flat-square)
-![Version](https://img.shields.io/badge/version-2.0.2-0A84FF?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.0.3-0A84FF?style=flat-square)
 ![Swift](https://img.shields.io/badge/Swift-6-orange?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPLv3-green?style=flat-square)
 [![Sponsor](https://img.shields.io/badge/%E2%98%95-Support-pink?style=flat-square)](https://paypal.me/CuongNguyen557)
 
 > Built because the MacBook notch swallows menu-bar icons and crowded bars get out of hand fast. SystemBar is free, open source, local-only, and keeps Screen Recording strictly opt-in.
+
+## What's New in v2.0.3
+
+- **Single-display macOS 26 (Tahoe) names & app icons** — When only the built-in display is active and Control Center labels third-party status items `Item-0`, SystemBar resolves real owning apps and app icons through Accessibility (`AXExtrasMenuBar`) with bounded timeouts and PID caching.
+- **Click `In Notch` items on a single MacBook display** — When no un-notched external display is attached, clicking a notch-trapped item triggers `AXPress` (with `AXShowMenu` fallback for third-party apps) directly on the owning app's status item instead of aborting.
+- **Reliable in-process Chevron Rescue** — Detaches and releases the old `NSStatusItem` before writing `Preferred Position = 1.0`, prevents `divider` from collapsing whenever `chevron` sits to its left, adds a one-click **Rescue Chevron** pill in Second Bar when clipped, and auto-rescues if you reopen `SystemBar.app` from Spotlight or Finder.
+- **Accurate header badges & `.common` auto-collapse timers** — Separates `hidden` (collapsed) and `notch` (notch-clipped) counts cleanly and runs auto-collapse timers in `RunLoop.common` mode.
+- **Clean release archive** — Release builds are packaged without macOS `._*` AppleDouble entries.
 
 ## What's New in v2.0.2
 
@@ -73,7 +81,7 @@ Without Screen Recording, macOS 14/15 falls back to app icons, and Apple's own C
 ## Logs & Project Docs
 
 - [Architecture.md](Architecture.md) — Module layout, macOS 26 scanning, notch recovery, concurrency safety
-- [Features.md](Features.md) — Complete v2.0.2 feature breakdown
+- [Features.md](Features.md) — Complete v2.0.3 feature breakdown
 - [Checklist.md](Checklist.md) — Audit, build, and QA checklist
 - Runtime logs: `~/Library/Logs/SystemBar/systembar.log` and `~/Library/Caches/SystemBar-startup.log` (local only; clicks are logged as window IDs and coordinates, never app names)
 - Local QA & build logs: `logs/`

@@ -165,6 +165,79 @@ enum MenuBarGeometry {
         guard isPushedOffPrimary, !isOnOtherScreen else { return .unknown }
         return .clipped(overlap: gap.upperBound - chevron.minX)
     }
+
+    /// True if the chevron sits to the left of the divider on the **same** screen's
+    /// menu bar. Collapsing the divider in that state would push SystemBar's own
+    /// chevron thousands of points off-screen.
+    static func isChevronLeftOfDivider(
+        chevron: CGRect?,
+        divider: CGRect?,
+        screens: [ScreenGeometry],
+        barThickness: CGFloat
+    ) -> Bool {
+        guard let chevron, let divider else { return false }
+        guard let dividerScreen = dividerScreenIndex(divider, screens: screens, barThickness: barThickness) else {
+            return false
+        }
+        guard isInStrip(chevron, of: screens[dividerScreen].frame, barThickness: barThickness) else {
+            return false
+        }
+        return chevron.maxX <= divider.maxX - 1
+    }
+
+    /// True if `divider` is hidden behind or overlapping the primary display's
+    /// notch (so the user cannot see or ⌘-drag it during Reveal Divider).
+    static func isDividerBlockedByNotch(
+        divider: CGRect?,
+        isOnscreen: Bool?,
+        screens: [ScreenGeometry],
+        barThickness: CGFloat
+    ) -> Bool {
+        guard let primary = screens.first, let gap = primary.notchGap, let divider else {
+            return false
+        }
+        if isInStrip(divider, of: primary.frame, barThickness: barThickness) {
+            if divider.minX < gap.upperBound + 4 { return true }
+            if isOnscreen == false && primary.isBarVisible { return true }
+            return false
+        }
+        // Pushed left of the primary display while expanded means it overflowed past the notch.
+        return divider.midX < primary.frame.minX
+            && isInStripY(divider.midY, of: primary.frame, barThickness: barThickness)
+    }
+
+    /// Computes a `Preferred Position` (points from right edge) that places
+    /// `divider` cleanly to the right of the primary notch and left of `chevron`.
+    static func safeDividerPreferredPosition(primary: ScreenGeometry?) -> Double {
+        guard let primary, let gap = primary.notchGap else { return 220 }
+        let rightSpan = max(0, primary.frame.maxX - gap.upperBound)
+        let offset = min(320, max(120, rightSpan * 0.45))
+        return Double(offset.rounded())
+    }
+}
+
+/// Pure decision table for `ControlItemManager.applyCollapsed()` so the reset
+/// and left-of-divider guard state machine can be unit-tested exhaustively.
+enum CollapseGuardDecision: Equatable, Sendable {
+    case deferUntilResetCompletes
+    case collapse
+    case rescueAndKeepRequestedCollapse
+    case abortAndStayExpanded
+
+    static func evaluate(
+        isResetting: Bool,
+        chevronExists: Bool,
+        chevronLeftOfDivider: Bool,
+        canAutoRescue: Bool
+    ) -> CollapseGuardDecision {
+        if isResetting || !chevronExists {
+            return .deferUntilResetCompletes
+        }
+        if !chevronLeftOfDivider {
+            return .collapse
+        }
+        return canAutoRescue ? .rescueAndKeepRequestedCollapse : .abortAndStayExpanded
+    }
 }
 
 /// Describes where SystemBar's chevron sits relative to a notched display.
@@ -470,5 +543,85 @@ enum SecondBarKeyAction: Equatable, Sendable {
         case 36, 76: return .activate
         default: return .passThrough
         }
+    }
+}
+
+// MARK: - Accessibility frame matching
+
+/// Matches unresolved status-item `CGWindow` frames against `AXExtrasMenuBar`
+/// child frames in Cocoa coordinates. Pure logic so it can be unit-tested
+/// without Accessibility IPC.
+enum AXFrameMatcher {
+    /// Two-pass greedy closest matching:
+    /// 1. Tight matches (center distance <= 4pt) claim their AX entry first.
+    /// 2. Relaxed matches (same horizontal strip `|dy| <= 16pt`, `|dx| <= 16pt`)
+    ///    cover padded Electron/SwiftUI status items without stealing neighbors.
+    static func match(
+        windows: [(id: CGWindowID, frame: CGRect)],
+        axFrames: [CGRect]
+    ) -> [CGWindowID: Int] {
+        guard !windows.isEmpty, !axFrames.isEmpty else { return [:] }
+
+        var matched: [CGWindowID: Int] = [:]
+        var usedAX: Set<Int> = []
+
+        func runPass(maxDX: CGFloat, maxDY: CGFloat, maxDist: CGFloat) {
+            var pairs: [(winID: CGWindowID, axIdx: Int, dist: CGFloat)] = []
+            for win in windows where matched[win.id] == nil {
+                for (axIdx, axFrame) in axFrames.enumerated() where !usedAX.contains(axIdx) {
+                    let dx = abs(axFrame.midX - win.frame.midX)
+                    let dy = abs(axFrame.midY - win.frame.midY)
+                    guard dx <= maxDX, dy <= maxDY else { continue }
+                    let dist = hypot(dx, dy)
+                    if dist <= maxDist {
+                        pairs.append((win.id, axIdx, dist))
+                    }
+                }
+            }
+            pairs.sort { $0.dist < $1.dist }
+            for pair in pairs {
+                guard matched[pair.winID] == nil, !usedAX.contains(pair.axIdx) else { continue }
+                matched[pair.winID] = pair.axIdx
+                usedAX.insert(pair.axIdx)
+            }
+        }
+
+        runPass(maxDX: 4, maxDY: 4, maxDist: 4)
+        runPass(maxDX: 16, maxDY: 16, maxDist: 18)
+        return matched
+    }
+}
+
+/// Pure child-selection rule for `MenuBarAXResolver.press`.
+///
+/// Only falls back to a positional-free match when the app owns **exactly one**
+/// total `AXExtrasMenuBar` child (never when multiple children exist and only
+/// one happens to report `AXEnabled == true`, which could press the wrong item).
+enum AXChildSelector {
+    static func selectIndex(
+        frames: [CGRect?],
+        isDisabled: [Bool],
+        referenceFrame: CGRect,
+        maxDistance: CGFloat = 28
+    ) -> Int? {
+        guard !frames.isEmpty, frames.count == isDisabled.count else { return nil }
+        let targetCenter = CGPoint(x: referenceFrame.midX, y: referenceFrame.midY)
+
+        func nearest(in indices: [Int]) -> Int? {
+            var best: (idx: Int, dist: CGFloat)?
+            for idx in indices {
+                guard let frame = frames[idx] else { continue }
+                let dist = hypot(frame.midX - targetCenter.x, frame.midY - targetCenter.y)
+                if dist <= maxDistance, best == nil || dist < best!.dist {
+                    best = (idx, dist)
+                }
+            }
+            return best?.idx
+        }
+
+        let enabledIndices = frames.indices.filter { !isDisabled[$0] }
+        if let hit = nearest(in: enabledIndices) { return hit }
+        if let hit = nearest(in: Array(frames.indices)) { return hit }
+        return frames.count == 1 ? 0 : nil
     }
 }
