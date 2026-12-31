@@ -3,5 +3,8 @@ build/
 .DS_Store
 *.xcodeproj
 
+# Local-only logs & QA screenshots
+logs/
+
 # Claude Code harness (local-only)
 .claude/

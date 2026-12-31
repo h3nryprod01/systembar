@@ -2,63 +2,57 @@ import AppKit
 
 /// Activates the *real* menu-bar item that a Second Bar proxy stands for.
 ///
-/// We can't move another app's status item, so to trigger one that SystemBar has
-/// hidden we must briefly bring it back on screen, synthesize a click at its real
-/// location, then restore the hidden state.
-///
-/// Synthesizing a click into another process requires **Accessibility**
-/// permission (this is the only place SystemBar needs it — listing items needs
-/// nothing). It does NOT require Screen Recording.
+/// When an item is trapped behind the MacBook notch on the primary display,
+/// `MenuBarScanner.resolveClickableTarget(for:)` locates its live, on-screen
+/// replica on a connected non-notched external display so clicking it still
+/// opens the real menu/popover instead of hitting the camera housing.
 @MainActor
 enum MenuBarActivator {
-    /// Whether we're allowed to post synthetic events to other apps.
     static var hasAccessibility: Bool {
         AXIsProcessTrusted()
     }
 
-    /// Prompt the user to grant Accessibility (opens System Settings pane).
     static func requestAccessibility() {
-        // The constant `kAXTrustedCheckOptionPrompt` is a non-Sendable global; its
-        // value is the stable string "AXTrustedCheckOptionPrompt".
         let options = ["AXTrustedCheckOptionPrompt": true]
         _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
     }
 
-    /// Click the given item at its on-screen location.
-    /// - Parameter reveal: called first to make sure hidden items are on screen.
-    ///   The caller is responsible for re-collapsing later (e.g. via auto-rehide);
-    ///   we deliberately do NOT force a quick re-collapse here, because moving the
-    ///   status item dismisses popover-style menus (Notion, etc.) the instant they
-    ///   open. NSMenu-style menus (Telegram) survive it, which is why only some
-    ///   apps appeared to "flash and vanish".
     static func click(_ item: MenuBarItem, reveal: () -> Void) {
         guard hasAccessibility else {
+            SystemBarLogger.log("Accessibility missing when attempting to click '\(item.displayName)'", level: "WARN")
             requestAccessibility()
             return
         }
 
         reveal()
 
-        // Give the menu bar a beat to re-lay-out the now-revealed items, then
-        // re-scan so we click the item's *current* (revealed) position.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            // Match by windowID — it is unique and stable. Matching by pid/owner
-            // is wrong: every Control Center module shares one process, so that
-            // would always resolve to the leftmost item, not the clicked one.
-            // Scanned fresh by the panel just before this, so ids are current.
-            guard let target = MenuBarScanner.scan().first(where: { $0.id == item.id }) else { return }
-            postClick(at: target.frame)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+            if let resolved = MenuBarScanner.resolveClickableTarget(for: item) {
+                if let via = resolved.viaExternalScreen {
+                    SystemBarLogger.log("Routing notched item '\(item.displayName)' click to external screen '\(via)'")
+                }
+                postClick(at: resolved.target.frame, label: item.displayName, id: resolved.target.id)
+                return
+            }
+
+            // Truly unreachable (e.g. single-display MacBook where the item is
+            // hidden behind the notch with no external replica). Don't misfire
+            // into the app's menu bar text; log clearly and activate the app if possible.
+            SystemBarLogger.log("No clickable on-screen target for '\(item.displayName)' (wid=\(item.id), placement=\(item.placement.rawValue))", level: "WARN")
+            if let bundleID = item.bundleIdentifier,
+               let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
+                running.activate(options: [.activateAllWindows])
+                SystemBarLogger.log("Fallback: brought '\(item.displayName)' app to front")
+            } else {
+                NSSound.beep()
+            }
         }
     }
 
-    /// Synthesize a left click at the centre of `cocoaFrame`. The cursor is left
-    /// on the item (not warped back): warping the cursor away can dismiss a
-    /// transient popover the moment it opens. The bar re-collapses later via the
-    /// owner's auto-rehide timer, by which time the menu/popover is done.
-    private static func postClick(at cocoaFrame: CGRect) {
-        // Convert Cocoa (bottom-left) centre back to CG (top-left) for CGEvent.
+    private static func postClick(at cocoaFrame: CGRect, label: String, id: CGWindowID) {
         let screenHeight = NSScreen.screens.first?.frame.height ?? 0
         let point = CGPoint(x: cocoaFrame.midX, y: screenHeight - cocoaFrame.midY)
+        SystemBarLogger.log("Click-through '\(label)' (wid=\(id)) at CG (\(Int(point.x)), \(Int(point.y)))")
 
         warp(to: point)
         post(.leftMouseDown, at: point)
@@ -75,7 +69,6 @@ enum MenuBarActivator {
 
     private static func warp(to point: CGPoint) {
         CGWarpMouseCursorPosition(point)
-        // Re-couple the hardware mouse to the cursor immediately after warping.
         CGAssociateMouseAndMouseCursorPosition(1)
     }
 }

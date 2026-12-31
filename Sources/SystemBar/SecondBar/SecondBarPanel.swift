@@ -1,30 +1,44 @@
 import AppKit
 import SwiftUI
 
-/// A floating, borderless panel that appears just below the menu bar and lists
-/// every status item as a clickable proxy.
-///
-/// Living in its own window means it is **immune to the notch** — items never get
-/// swallowed the way they do when crammed into the real menu bar.
+/// Borderless panel that can accept keyboard focus for instant search and
+/// arrow-key navigation without aggressively activating the app.
+final class FloatingSecondBarPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Floating frosted-glass Second Bar that lists every status item (visible,
+/// hidden, and trapped behind the notch) with instant display, live capture
+/// fill-in, search, and keyboard control.
 @MainActor
 final class SecondBarPanel {
-    private var panel: NSPanel?
+    private var panel: FloatingSecondBarPanel?
     private var dismissMonitor: Any?
+    private var keyMonitor: Any?
     private var autoHideTimer: Timer?
-    private let onActivate: (MenuBarItem) -> Void
-    /// Reveal the real bar and keep it revealed (auto-rehide collapses it later).
-    /// Returns once the menu bar has re-laid-out, so a following scan is fresh.
-    private let revealAndStay: () -> Void
+    private var presentationToken: UInt64 = 0
+    private var isPresenting = false
+    private var isHovering = false
+    private var currentAnchor: NSScreen?
 
-    init(onActivate: @escaping (MenuBarItem) -> Void,
-         revealAndStay: @escaping () -> Void) {
+    private let state = SecondBarState()
+    private let onActivate: (MenuBarItem) -> Void
+    private let revealAndStay: () -> Void
+    private let onOpenSettings: (NSScreen?) -> Void
+    private let onDismiss: () -> Void
+
+    init(
+        onActivate: @escaping (MenuBarItem) -> Void,
+        revealAndStay: @escaping () -> Void,
+        onOpenSettings: @escaping (NSScreen?) -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
         self.onActivate = onActivate
         self.revealAndStay = revealAndStay
+        self.onOpenSettings = onOpenSettings
+        self.onDismiss = onDismiss
     }
-
-    /// Set as soon as a show starts (before the async image capture finishes) so
-    /// rapid toggles can't spawn duplicate, untracked panels.
-    private var isPresenting = false
 
     var isVisible: Bool { panel != nil }
 
@@ -32,92 +46,271 @@ final class SecondBarPanel {
         if isVisible || isPresenting {
             hide()
         } else {
-            isPresenting = true
             Task { await show(anchor: screen) }
         }
     }
 
     func show(anchor screen: NSScreen?) async {
+        presentationToken &+= 1
+        let token = presentationToken
         isPresenting = true
-        // Never leave an old panel behind — collapse any existing one first.
-        hidePanelOnly()
 
-        // Reveal the real bar and KEEP it revealed, then scan FRESH. This is the
-        // key correctness fix: status-item windowIDs churn, so a cached snapshot
-        // goes stale — clicking would hit whatever item now owns that old id (we
-        // saw a Notion icon resolve to Control Center). Scanning at click time,
-        // with everything on screen, gives current ids so clicks land correctly.
-        // Reveal-and-STAY (vs the old reveal-then-collapse) means no flicker; the
-        // bar re-collapses later via the owner's auto-rehide timer.
+        let screens = NSScreen.screens
+        let initialScreen = screens.first ?? screen ?? NSScreen.main
+        let displayScreen = screen ?? initialScreen
+        currentAnchor = initialScreen
+        refreshScreenOptions(for: initialScreen)
+
+        state.query = ""
+        state.filter = .all
+        state.selectedIndex = 0
+        state.hoveredID = nil
+        state.showLabels = Preferences.shared.showSecondBarLabels
+        state.hasScreenRecording = ScreenRecordingPermission.isGranted
+        state.hasAccessibility = MenuBarActivator.hasAccessibility
+        state.notchClearance = MenuBarScanner.chevronNotchClearance(on: screens.first)
+        state.isLoading = true
+
+        // Snapshot placements BEFORE revealing so hidden/notched badges reflect
+        // the real collapsed state immediately.
+        let includeSystem = Preferences.shared.showSystemItemsInSecondBar
+        let preScan = MenuBarScanner.scan(on: initialScreen, includeSystemItems: includeSystem)
+        let prePlacementByID = Dictionary(uniqueKeysWithValues: preScan.map { ($0.id, $0.placement) })
+        let prePlacementByBundle = Dictionary(
+            preScan.compactMap { item -> (String, MenuBarItemPlacement)? in
+                guard let bundle = item.bundleIdentifier, !item.isSystemItem else { return nil }
+                return (bundle, item.placement)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        // Show panel IMMEDIATELY with real names + app icons (no 800ms lag!).
+        state.items = preScan
+        state.images = [:]
+        state.stripBackedIDs = []
+        state.clampSelection()
+        presentPanel(on: displayScreen)
+
         revealAndStay()
-        try? await Task.sleep(nanoseconds: 200_000_000)
-        let items = MenuBarScanner.scan(on: screen)
-        let images = await MenuBarItemCapture.captureImages(for: items)
+        try? await Task.sleep(nanoseconds: 220_000_000)
+        guard token == presentationToken else { return }
 
-        let root = SecondBarView(items: items, images: images) { [weak self] item in
-            self?.onActivate(item)
-            self?.hide()
+        let fresh = await scanAndCapture(
+            screen: initialScreen,
+            includeSystem: includeSystem,
+            prePlacementByID: prePlacementByID,
+            prePlacementByBundle: prePlacementByBundle
+        )
+        guard token == presentationToken else { return }
+
+        state.items = fresh.items
+        state.images = fresh.images
+        state.stripBackedIDs = fresh.stripBackedIDs
+        state.isLoading = false
+        state.clampSelection()
+
+        if let panel {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            let size = panel.contentView?.fittingSize ?? panel.frame.size
+            position(panel, size: size, on: displayScreen)
         }
 
-        let hosting = NSHostingView(rootView: root)
-        hosting.layoutSubtreeIfNeeded()
-        let size = hosting.fittingSize
+        SystemBarLogger.log("Second Bar shown with \(fresh.items.count) items (\(state.hiddenCount) hidden/notched)")
+    }
 
-        let panel = makePanel(size: size)
-        // Place the SwiftUI content inside the rounded blur background.
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        if let container = panel.contentView {
-            container.addSubview(hosting)
-            NSLayoutConstraint.activate([
-                hosting.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                hosting.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                hosting.topAnchor.constraint(equalTo: container.topAnchor),
-                hosting.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            ])
+    private func presentPanel(on displayScreen: NSScreen?) {
+        if panel == nil {
+            let root = SecondBarView(
+                state: state,
+                onTap: { [weak self] item in self?.activateAndHide(item) },
+                onRefresh: { [weak self] in Task { await self?.refreshCurrentScreen() } },
+                onOpenSettings: { [weak self] in
+                    let screen = self?.panel?.screen
+                    self?.hide()
+                    self?.onOpenSettings(screen)
+                },
+                onSelectScreen: { [weak self] index in
+                    Task { await self?.switchToScreen(index: index) }
+                },
+                onClose: { [weak self] in self?.hide() },
+                onHoverChange: { [weak self] hovering in
+                    self?.isHovering = hovering
+                    self?.updateAutoHideTimer()
+                }
+            )
+
+            let hosting = NSHostingView(rootView: root)
+            hosting.layoutSubtreeIfNeeded()
+            let size = hosting.fittingSize
+
+            let panel = makePanel(size: size)
+            hosting.translatesAutoresizingMaskIntoConstraints = false
+            if let container = panel.contentView {
+                container.addSubview(hosting)
+                NSLayoutConstraint.activate([
+                    hosting.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                    hosting.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                    hosting.topAnchor.constraint(equalTo: container.topAnchor),
+                    hosting.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                ])
+            }
+            position(panel, size: size, on: displayScreen)
+            self.panel = panel
+        } else if let panel {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            let size = panel.contentView?.fittingSize ?? panel.frame.size
+            position(panel, size: size, on: displayScreen)
         }
-        position(panel, size: size, on: screen ?? NSScreen.main)
-        panel.orderFrontRegardless()
-        self.panel = panel
+
+        panel?.makeKeyAndOrderFront(nil)
         isPresenting = false
         installDismissMonitor()
-        scheduleAutoHide()
+        installKeyMonitor()
+        updateAutoHideTimer()
     }
 
     func hide() {
+        presentationToken &+= 1
+        let wasActive = panel != nil || isPresenting
         isPresenting = false
+        isHovering = false
         hidePanelOnly()
-    }
-
-    /// Close the panel automatically after the configured idle period.
-    private func scheduleAutoHide() {
-        autoHideTimer?.invalidate()
-        autoHideTimer = nil
-        let seconds = Preferences.shared.autoRehideSeconds
-        guard seconds > 0 else { return }
-        autoHideTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(seconds),
-                                             repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.hide() }
+        if wasActive {
+            onDismiss()
         }
     }
 
-    /// Tear down the current panel without touching `isPresenting` (used both by
-    /// `hide()` and at the start of `show()` to guarantee a single live panel).
+    func refreshPreferences() {
+        state.showLabels = Preferences.shared.showSecondBarLabels
+        state.hasScreenRecording = ScreenRecordingPermission.isGranted
+        state.hasAccessibility = MenuBarActivator.hasAccessibility
+        if isVisible {
+            Task { await refreshCurrentScreen() }
+        }
+    }
+
+    private func activateAndHide(_ item: MenuBarItem) {
+        onActivate(item)
+        hide()
+    }
+
+    private func refreshScreenOptions(for selected: NSScreen?) {
+        let screens = NSScreen.screens
+        state.screenOptions = screens.enumerated().map { idx, scr in
+            if idx == 0 {
+                let shortName = scr.localizedName
+                    .replacingOccurrences(of: "Built-in Retina Display", with: "Built-in")
+                return "\(shortName) (Main)"
+            }
+            return scr.localizedName
+        }
+        if let selected, let idx = screens.firstIndex(of: selected) {
+            state.selectedScreenIndex = idx
+        } else {
+            state.selectedScreenIndex = 0
+        }
+    }
+
+    private func switchToScreen(index: Int) async {
+        let screens = NSScreen.screens
+        guard screens.indices.contains(index) else { return }
+        currentAnchor = screens[index]
+        state.selectedScreenIndex = index
+        state.selectedIndex = 0
+        await refreshCurrentScreen()
+    }
+
+    private func refreshCurrentScreen() async {
+        presentationToken &+= 1
+        let token = presentationToken
+        state.isLoading = true
+        state.hasScreenRecording = ScreenRecordingPermission.isGranted
+        state.hasAccessibility = MenuBarActivator.hasAccessibility
+
+        let includeSystem = Preferences.shared.showSystemItemsInSecondBar
+        let fresh = await scanAndCapture(
+            screen: currentAnchor ?? NSScreen.screens.first,
+            includeSystem: includeSystem,
+            prePlacementByID: [:],
+            prePlacementByBundle: [:]
+        )
+        guard token == presentationToken else { return }
+        state.items = fresh.items
+        state.images = fresh.images
+        state.stripBackedIDs = fresh.stripBackedIDs
+        state.isLoading = false
+        state.clampSelection()
+    }
+
+    private func scanAndCapture(
+        screen: NSScreen?,
+        includeSystem: Bool,
+        prePlacementByID: [CGWindowID: MenuBarItemPlacement],
+        prePlacementByBundle: [String: MenuBarItemPlacement]
+    ) async -> (items: [MenuBarItem], images: [CGWindowID: NSImage], stripBackedIDs: Set<CGWindowID>) {
+        let scanned = MenuBarScanner.scan(on: screen, includeSystemItems: includeSystem)
+        let merged = scanned.map { item -> MenuBarItem in
+            let preserved = prePlacementByID[item.id]
+                ?? item.bundleIdentifier.flatMap { prePlacementByBundle[$0] }
+            // Keep pre-reveal `.hidden` badges even when revealing temporarily
+            // slides those icons into the primary display's notch (fixes the
+            // transient `1 notch -> 9 notch` flip!).
+            guard let preserved, preserved != item.placement,
+                  (preserved == .hidden || item.placement == .visible) else {
+                return item
+            }
+            return MenuBarItem(
+                id: item.id,
+                pid: item.pid,
+                ownerName: item.ownerName,
+                windowName: item.windowName,
+                bundleIdentifier: item.bundleIdentifier,
+                displayName: item.displayName,
+                frame: item.frame,
+                placement: preserved,
+                isSystemItem: item.isSystemItem,
+                isOnscreen: item.isOnscreen
+            )
+        }
+        let capture = await MenuBarItemCapture.captureImages(for: merged, targetScreenFrame: screen?.frame)
+        return (merged, capture.images, capture.stripBackedIDs)
+    }
+
+    private func updateAutoHideTimer() {
+        autoHideTimer?.invalidate()
+        autoHideTimer = nil
+        guard panel != nil, !isHovering else { return }
+        let seconds = Preferences.shared.autoRehideSeconds
+        guard seconds > 0 else { return }
+        autoHideTimer = Timer.scheduledTimer(
+            withTimeInterval: TimeInterval(max(12, seconds)),
+            repeats: false
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.state.query.isEmpty {
+                    self.updateAutoHideTimer()
+                    return
+                }
+                self.hide()
+            }
+        }
+    }
+
     private func hidePanelOnly() {
         autoHideTimer?.invalidate()
         autoHideTimer = nil
         removeDismissMonitor()
+        removeKeyMonitor()
         panel?.orderOut(nil)
         panel = nil
     }
 
-    /// Close the Second Bar when the user clicks anywhere outside it — the panel
-    /// is non-activating, so it never resigns key on its own.
     private func installDismissMonitor() {
+        removeDismissMonitor()
         dismissMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
-            // Any click outside our panel (global monitor only fires for other
-            // apps / outside our windows) dismisses it.
             Task { @MainActor in self?.hide() }
         }
     }
@@ -129,15 +322,56 @@ final class SecondBarPanel {
         }
     }
 
-    // MARK: - Window plumbing
+    private func installKeyMonitor() {
+        removeKeyMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.panel != nil, event.window == self.panel else { return event }
+            switch event.keyCode {
+            case 53: // Esc
+                self.hide()
+                return nil
+            case 123: // Left
+                self.state.moveSelection(dx: -1, dy: 0)
+                self.updateAutoHideTimer()
+                return nil
+            case 124: // Right
+                self.state.moveSelection(dx: 1, dy: 0)
+                self.updateAutoHideTimer()
+                return nil
+            case 125: // Down
+                self.state.moveSelection(dx: 0, dy: 1)
+                self.updateAutoHideTimer()
+                return nil
+            case 126: // Up
+                self.state.moveSelection(dx: 0, dy: -1)
+                self.updateAutoHideTimer()
+                return nil
+            case 36, 76: // Return / Enter
+                if let active = self.state.activeItem {
+                    self.activateAndHide(active)
+                }
+                return nil
+            default:
+                return event
+            }
+        }
+    }
 
-    private func makePanel(size: NSSize) -> NSPanel {
-        let panel = NSPanel(
+    private func removeKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+    }
+
+    private func makePanel(size: NSSize) -> FloatingSecondBarPanel {
+        let panel = FloatingSecondBarPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
+        panel.title = "SystemBar Second Bar"
         panel.level = .statusBar
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
@@ -146,31 +380,29 @@ final class SecondBarPanel {
         panel.hasShadow = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        // Dark, rounded background with a hairline border. Menu-bar icons are
-        // white template glyphs; captured against the dark bar they only read
-        // clearly on a dark surface (a light popover washed them out). The HUD
-        // material is dark in both light and dark mode, mirroring the menu bar.
         let effect = NSVisualEffectView()
         effect.material = .hudWindow
         effect.blendingMode = .behindWindow
         effect.state = .active
-        effect.appearance = NSAppearance(named: .vibrantDark)
+        effect.appearance = NSAppearance(named: .darkAqua)
         effect.wantsLayer = true
-        effect.layer?.cornerRadius = 10
+        effect.layer?.cornerRadius = 16
         effect.layer?.masksToBounds = true
         effect.layer?.borderWidth = 1
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.15).cgColor
+        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
         panel.contentView = effect
         return panel
     }
 
     private func position(_ panel: NSPanel, size: NSSize, on screen: NSScreen?) {
-        guard let screen = screen else { return }
-        let visible = screen.frame
-        let margin: CGFloat = 8
-        // Top-right corner, just under the menu bar.
-        let x = visible.maxX - size.width - margin
-        let y = visible.maxY - size.height - (NSStatusBar.system.thickness) - 2
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        guard let screen else { return }
+        let visible = screen.visibleFrame
+        let margin: CGFloat = 12
+        let topClearance = max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
+
+        let desiredX = visible.maxX - size.width - margin
+        let x = min(max(desiredX, visible.minX + margin), visible.maxX - size.width - margin)
+        let y = min(screen.frame.maxY - topClearance - size.height - 6, visible.maxY - size.height - 6)
+        panel.setFrameOrigin(NSPoint(x: x, y: max(visible.minY + margin, y)))
     }
 }

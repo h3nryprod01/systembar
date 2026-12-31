@@ -1,68 +1,67 @@
 import AppKit
 
-/// Owns the status-bar items SystemBar adds to the menu bar and implements the
-/// collapse / reveal behaviour.
-///
-/// macOS gives no public API to hide another app's status item. The only
-/// technique that works (and the one Bartender / Ice / Hidden Bar all use) is
-/// the "expanding separator" trick:
-///
-/// The menu bar lays items out right-to-left. We add our own `divider` status
-/// item. When we set its `length` to a very large value it consumes the whole
-/// bar and pushes every item to its LEFT off the left edge of the screen — they
-/// become invisible. Shrinking the divider lets them slide back into view.
-///
-/// The user decides which icons get hidden by ⌘-dragging them to the LEFT of
-/// our divider. Icons kept to the RIGHT of the divider stay always-visible.
+/// Owns SystemBar's menu-bar control items (`chevron` + expanding `divider`),
+/// global hotkey, floating Second Bar, Settings, and Setup Guide.
 ///
 /// Layout (left → right):
-///   [ … icons that collapse … ] [divider] [ … pinned icons … ] [chevron]
+///   [ … collapsible icons … ] [divider] [ … pinned icons … ] [chevron]
 @MainActor
 final class ControlItemManager {
-    /// Width the divider expands to when collapsing. Measured against Hidden Bar
-    /// 1.8, whose divider expands to ~5000pt at runtime — a width bounded to
-    /// screenWidth (≈1700 here) is too small to push items off the left edge, so
-    /// nothing actually hides. Use a generous multiple of the widest screen.
     private static func collapsedLength(for screen: NSScreen?) -> CGFloat {
         let width = screen?.frame.width ?? NSScreen.main?.frame.width ?? 2000
         return max(5000, width * 3)
     }
-    // Expanded width of the divider. 20pt (matching Hidden Bar) so it presents a
-    // real, ⌘-draggable target — a 1pt divider is nearly impossible to grab,
-    // which blocks arranging it and thus collapsing.
+
     private static let expandedLength: CGFloat = 20
 
-    private let chevron: NSStatusItem
-    private let divider: NSStatusItem
+    private var chevron: NSStatusItem
+    private var divider: NSStatusItem
+
     private lazy var secondBar = SecondBarPanel(
         onActivate: { [weak self] item in self?.activate(item) },
-        revealAndStay: { [weak self] in self?.revealAndStay() }
+        revealAndStay: { [weak self] in self?.revealAndStay() },
+        onOpenSettings: { [weak self] screen in self?.openSettings(on: screen) },
+        onDismiss: { [weak self] in self?.handleSecondBarDismissed() }
     )
-    private let settings = SettingsWindowController()
-    private let onboarding = OnboardingWindowController()
+
+    private lazy var settings = SettingsWindowController(actions: SettingsActions(
+        openSecondBar: { [weak self] screen in self?.openSecondBar(anchor: screen) },
+        revealDivider: { [weak self] in self?.revealDivider() },
+        resetChevronPosition: { [weak self] in self?.resetControlPositions() },
+        openOnboarding: { [weak self] screen in self?.showOnboarding(on: screen) },
+        currentHotkeyStatus: { [weak self] in self?.hotkeyStatus ?? .disabled },
+        currentNotchClearance: { [weak self] in self?.notchDiagnostics ?? .unknown },
+        refreshDiagnostics: { [weak self] in self?.refreshNotchDiagnostics(force: false) }
+    ))
+
+    private lazy var onboarding = OnboardingWindowController(
+        onOpenSettings: { [weak self] screen in self?.openSettings(on: screen) }
+    )
+
     private lazy var hotkey = GlobalHotkey { [weak self] in self?.primaryAction() }
     private var rehideTimer: Timer?
+    private var isAutoRehidePaused = false
+    private var prefsObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
+    private var lastAutoRescueDate: Date?
 
-    // Runtime collapse state. This is intentionally NOT persisted on every
-    // toggle: `Preferences.startCollapsed` is a *launch* preference (what state
-    // to start in), separate from the live state. Writing it on every reveal was
-    // the bug that stopped the bar from auto-collapsing on the next launch.
-    //
-    // On the very first launch start expanded so the user can see their icons
-    // (and our divider) and arrange them before anything gets hidden.
-    private var isCollapsed: Bool = Preferences.shared.isFirstLaunch
-        ? false
-        : Preferences.shared.startCollapsed {
-        didSet { applyState(); scheduleAutoRehide() }
-    }
+    private(set) var notchDiagnostics: NotchClearance = .unknown
+    var hotkeyStatus: HotkeyStatus { hotkey.status }
+
+    /// Runtime collapse state (separate from the `startCollapsed` launch preference).
+    private var isCollapsed: Bool
 
     init() {
-        // The clickable control. Sits to the right of the pinned section.
-        chevron = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        // The expanding separator that does the hiding.
-        divider = NSStatusBar.system.statusItem(withLength: Self.expandedLength)
+        // On fresh launch, prioritize the rightmost safe slot on the main
+        // display so single-display MacBook users always see SystemBar first.
+        Preferences.shared.ensureInitialChevronPlacement()
 
-        // Persist the user's ⌘-drag ordering across launches.
+        isCollapsed = Preferences.shared.isFirstLaunch
+            ? false
+            : Preferences.shared.startCollapsed
+
+        chevron = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        divider = NSStatusBar.system.statusItem(withLength: Self.expandedLength)
         chevron.autosaveName = "SystemBar.chevron"
         divider.autosaveName = "SystemBar.divider"
     }
@@ -70,99 +69,186 @@ final class ControlItemManager {
     func install() {
         configureChevron()
         configureDivider()
-        // Start expanded; collapse a beat later. Following Hidden Bar: at launch
-        // the status items aren't position-restored yet, so collapsing has to
-        // wait ~1s for autosave to place the divider. We don't gate this on
-        // "is anything to the left?" — when collapsed the divider's reported X is
-        // garbage (it's 2000+pt wide), which made the old guard skip wrongly.
+
+        // Start expanded so macOS finishes restoring autosaved positions before collapsing.
         divider.length = Self.expandedLength
+        updateChevronIcon()
+
         if isCollapsed {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                self?.applyCollapsed()
+                guard let self, self.isCollapsed else { return }
+                self.applyCollapsed()
+                self.scheduleNotchDiagnosticsRefresh(delay: 0.45)
             }
+        } else {
+            scheduleNotchDiagnosticsRefresh(delay: 1.4)
         }
+
         hotkey.setEnabled(Preferences.shared.hotkeyEnabled)
-        NotificationCenter.default.addObserver(
+
+        prefsObserver = NotificationCenter.default.addObserver(
             forName: .systemBarPreferencesChanged, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.refreshFromPreferences() }
         }
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                self?.refreshNotchDiagnostics()
+            }
+        }
+
         if Preferences.shared.isFirstLaunch {
+            Preferences.shared.markLaunched()
             onboarding.show()
+        } else {
+            Preferences.shared.markLaunched()
         }
     }
 
-    /// Re-read settings that affect live behaviour (called when Settings change).
     func refreshFromPreferences() {
         hotkey.setEnabled(Preferences.shared.hotkeyEnabled)
+        secondBar.refreshPreferences()
+        scheduleAutoRehide()
     }
 
-    /// The primary action for the chevron's left-click and the hotkey: reveal the
-    /// hidden icons in place (in the real menu bar), then auto-collapse after the
-    /// configured delay. The floating Second Bar is opened separately, from the
-    /// right-click menu, so this stays flicker-free.
-    func primaryAction() {
-        toggle()
+    private func scheduleNotchDiagnosticsRefresh(delay: TimeInterval = 0.4) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.refreshNotchDiagnostics(force: false)
+        }
+    }
+
+    func refreshNotchDiagnostics(force: Bool = false) {
+        // Don't sample transient positions while Second Bar or Reveal Divider
+        // has temporarily expanded the bar (causes clipped/tight flapping).
+        if !force && (secondBar.isVisible || isAutoRehidePaused) {
+            return
+        }
+        let updated = MenuBarScanner.chevronNotchClearance(on: NSScreen.screens.first)
+        if !updated.isSubstantiallyEqual(to: notchDiagnostics) {
+            notchDiagnostics = updated
+            SystemBarLogger.log("Notch clearance updated: \(updated.shortLogDescription)")
+            updateChevronIcon()
+            NotificationCenter.default.post(name: .systemBarDiagnosticsChanged, object: nil)
+        }
+
+        // Auto-rescue the chevron onto the rightmost safe slot of the main
+        // display if macOS hides/clips it near the notch (cooldown prevents loops).
+        if case .clipped = updated, Preferences.shared.autoRescueFromNotch {
+            let cooldownElapsed = lastAutoRescueDate.map { Date().timeIntervalSince($0) >= 60 } ?? true
+            if cooldownElapsed {
+                lastAutoRescueDate = Date()
+                SystemBarLogger.log("Auto-rescuing chevron from notch onto main display safe slot")
+                resetControlPositions()
+            }
+        }
+    }
+
+    func primaryAction(event: NSEvent? = nil) {
+        switch Preferences.shared.primaryClickAction {
+        case .openSecondBar:
+            openSecondBar(anchor: event?.window?.screen ?? chevron.button?.window?.screen)
+        case .toggleMenuBar:
+            toggle(event: event)
+        }
     }
 
     // MARK: - Public actions
 
-    @objc func toggle() {
-        // On a secondary display macOS blocks ⌘-drag, so the user can never
-        // arrange the divider there and collapsing can't hide anything. Explain
-        // that instead of silently doing nothing.
-        if !isCollapsed && isOnSecondaryDisplay {
+    @objc func toggle(_ sender: Any? = nil) {
+        toggle(event: NSApp.currentEvent)
+    }
+
+    func toggle(event: NSEvent?) {
+        if !isCollapsed && isEventOnSecondaryDisplay(event) && !Preferences.shared.suppressExternalDisplayHint {
             showExternalDisplayHint()
             return
         }
-        // Otherwise collapse/expand directly — like Hidden Bar, we trust the
-        // user's ⌘-drag arrangement and don't pre-scan to decide whether to act.
-        // (When collapsed, items pushed off-screen report bogus positions, so a
-        // "is anything to the left?" gate gives false negatives and wrongly
-        // blocks the toggle.) The Setup Guide explains arranging the divider.
-        isCollapsed.toggle()
+        setCollapsed(!isCollapsed, scheduleTimer: true)
     }
 
-    func collapse() { isCollapsed = true }
-    func reveal() { divider.length = Self.expandedLength }
-
-
-    /// True when SystemBar's controls are on a display that is NOT the macOS
-    /// main display (the one that owns the draggable menu bar).
-    private var isOnSecondaryDisplay: Bool {
-        guard let myScreen = divider.button?.window?.screen,
-              let mainScreen = NSScreen.screens.first else { return false }
-        return myScreen != mainScreen
+    func collapse() {
+        setCollapsed(true, scheduleTimer: false)
     }
 
-    /// Shown when the user tries to collapse on an external display, where macOS
-    /// blocks the ⌘-drag arranging that collapsing depends on.
+    func reveal() {
+        setCollapsed(false, scheduleTimer: false)
+    }
+
+    func prepareForTermination() {
+        invalidateAutoRehide()
+        if let prefsObserver { NotificationCenter.default.removeObserver(prefsObserver); self.prefsObserver = nil }
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver); self.screenObserver = nil }
+        hotkey.unregister()
+        divider.length = Self.expandedLength
+        isCollapsed = false
+        updateChevronIcon()
+    }
+
+    private func setCollapsed(_ collapsed: Bool, scheduleTimer: Bool) {
+        isCollapsed = collapsed
+        if collapsed {
+            applyCollapsed()
+        } else {
+            divider.length = Self.expandedLength
+            updateChevronIcon()
+        }
+        if scheduleTimer {
+            scheduleAutoRehide()
+        } else if collapsed {
+            invalidateAutoRehide()
+        }
+    }
+
+    private func isEventOnSecondaryDisplay(_ event: NSEvent?) -> Bool {
+        guard NSScreen.screens.count > 1,
+              let mainScreen = NSScreen.screens.first else {
+            return false
+        }
+        // Prefer the actual window where the click arrived; fall back to the
+        // chevron's window screen only when triggered programmatically.
+        guard let targetScreen = event?.window?.screen ?? chevron.button?.window?.screen else {
+            return false
+        }
+        return targetScreen != mainScreen
+    }
+
     private func showExternalDisplayHint() {
+        let wasPaused = isAutoRehidePaused
+        isAutoRehidePaused = true
+        invalidateAutoRehide()
+        defer {
+            isAutoRehidePaused = wasPaused
+            scheduleAutoRehide()
+        }
+
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Collapsing isn't available on this display"
+        alert.messageText = "Collapsing works on your main display"
         alert.informativeText = """
-        macOS only lets you ⌘-drag and arrange menu bar icons on your main \
-        display, so SystemBar can't hide icons on a secondary screen.
+        macOS only allows ⌘-dragging menu bar icons on your primary display, \
+        so hiding icons in place is disabled on this secondary screen.
 
-        Two ways around it:
-
-        • Use the Second Bar here — press \(GlobalHotkey.displayName) (or click the \
-        chevron) to see and click every icon. No arranging needed.
-
-        • Or make this screen your main display: System Settings → Displays, then \
-        drag the white menu bar onto this screen. Collapsing then works here too.
+        Use Second Bar (\(GlobalHotkey.displayName)) to see and click every icon \
+        on any screen without rearranging.
         """
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Don't show this tip again"
         alert.addButton(withTitle: "Open Second Bar")
         alert.addButton(withTitle: "Open Display Settings")
         alert.addButton(withTitle: "Cancel")
-        switch alert.runModal() {
+
+        let response = alert.runModal()
+        if alert.suppressionButton?.state == .on {
+            Preferences.shared.suppressExternalDisplayHint = true
+        }
+
+        switch response {
         case .alertFirstButtonReturn:
-            if ScreenRecordingPermission.isGranted {
-                toggleSecondBar()
-            } else {
-                ScreenRecordingPermission.request()
-            }
+            openSecondBar()
         case .alertSecondButtonReturn:
             if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
                 NSWorkspace.shared.open(url)
@@ -172,178 +258,300 @@ final class ControlItemManager {
         }
     }
 
-    /// If auto-rehide is enabled and we're currently revealed, schedule a
-    /// re-collapse after the configured idle period.
-    private func scheduleAutoRehide() {
+    private func invalidateAutoRehide() {
         rehideTimer?.invalidate()
         rehideTimer = nil
+    }
+
+    private func scheduleAutoRehide() {
+        invalidateAutoRehide()
         let seconds = Preferences.shared.autoRehideSeconds
-        guard seconds > 0, !isCollapsed else { return }
-        rehideTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(seconds),
-                                           repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.collapse() }
+        guard seconds > 0, !isCollapsed, !isAutoRehidePaused, !secondBar.isVisible else { return }
+        rehideTimer = Timer.scheduledTimer(
+            withTimeInterval: TimeInterval(seconds),
+            repeats: false
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isAutoRehidePaused, !self.secondBar.isVisible else { return }
+                self.collapse()
+            }
         }
     }
 
-    /// Open/close the floating Second Bar that lists every menu-bar item.
-    /// (The Second Bar's own auto-hide timer is managed inside SecondBarPanel,
-    /// because show() is async and the panel only exists after it completes.)
     @objc func toggleSecondBar() {
-        secondBar.toggle(anchor: chevron.button?.window?.screen)
+        secondBar.toggle(anchor: chevron.button?.window?.screen ?? NSScreen.screens.first)
     }
 
-    /// Menu action: open the Second Bar, requesting Screen Recording first if it
-    /// isn't granted yet (otherwise captured icons would be blank).
-    @objc private func openSecondBar() {
-        if ScreenRecordingPermission.isGranted {
-            toggleSecondBar()
-        } else {
-            ScreenRecordingPermission.request()
+    @objc func openSecondBar(anchor: NSScreen? = nil) {
+        if secondBar.isVisible {
+            secondBar.hide()
+            return
         }
+        // Second Bar v2.0 also works gracefully without Screen Recording (shows
+        // real app icons as fallback + an inline Enable button).
+        secondBar.toggle(anchor: anchor ?? chevron.button?.window?.screen ?? NSScreen.screens.first)
     }
 
-    /// Reveal the real bar and keep it revealed; the Second Bar calls this before
-    /// scanning so windowIDs are fresh and on screen. Switching to the
-    /// un-collapsed state arms the auto-rehide timer to re-collapse later.
+    /// Reveal the real bar and pause auto-rehide while Second Bar is open so
+    /// status items stay on screen with stable windowIDs and frames.
     func revealAndStay() {
-        if isCollapsed { isCollapsed = false } else { reveal() }
+        isAutoRehidePaused = true
+        invalidateAutoRehide()
+        setCollapsed(false, scheduleTimer: false)
     }
 
-    /// Activate the real item a Second Bar proxy stands for. The bar is already
-    /// revealed-and-staying (see revealAndStay), so we just click the icon at its
-    /// current, freshly-scanned position.
+    private func handleSecondBarDismissed() {
+        isAutoRehidePaused = false
+        scheduleAutoRehide()
+    }
+
     private func activate(_ item: MenuBarItem) {
-        MenuBarActivator.click(item, reveal: {})
+        MenuBarActivator.click(item, reveal: { [weak self] in
+            self?.setCollapsed(false, scheduleTimer: true)
+        })
+    }
+
+    /// Moves `chevron` back to the rightmost allowed slot on the main display
+    /// (keeping the user's `divider` position intact so their hidden/pinned
+    /// arrangement isn't lost!).
+    @objc func resetControlPositions() {
+        SystemBarLogger.log("Moving chevron to rightmost notch-safe slot (preserving divider)")
+        let wasPaused = isAutoRehidePaused
+        let wasCollapsed = isCollapsed
+        isAutoRehidePaused = true
+        invalidateAutoRehide()
+
+        // 1) Expand divider first so the recreated chevron never spawns left of
+        // a 5000pt collapsed divider.
+        divider.length = Self.expandedLength
+
+        // 2) Remove old chevron FIRST because `removeStatusItem` clears its
+        // saved `Preferred Position` key in UserDefaults.
+        NSStatusBar.system.removeStatusItem(chevron)
+
+        // 3) Set `Preferred Position = 1` AFTER removal and BEFORE assigning
+        // `autosaveName`, so macOS anchors chevron beside Control Center / Clock.
+        Preferences.shared.prioritizeChevronRightmost()
+        UserDefaults.standard.synchronize()
+
+        // 4) Recreate chevron; macOS reads the new preferred position immediately.
+        chevron = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        chevron.autosaveName = "SystemBar.chevron"
+        configureChevron()
+
+        updateChevronIcon()
+        isAutoRehidePaused = wasPaused
+
+        if wasCollapsed {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, self.isCollapsed else { return }
+                self.applyCollapsed()
+                self.scheduleAutoRehide()
+                self.scheduleNotchDiagnosticsRefresh(delay: 0.45)
+            }
+        } else {
+            scheduleAutoRehide()
+            scheduleNotchDiagnosticsRefresh(delay: 0.7)
+        }
     }
 
     // MARK: - Configuration
 
     private func configureChevron() {
         guard let button = chevron.button else { return }
-        button.image = Icons.chevron(collapsed: isCollapsed)
-        button.image?.isTemplate = true
+        button.imagePosition = .imageOnly
         button.target = self
         button.action = #selector(chevronClicked(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        button.toolTip = "SystemBar — click to show/hide menu bar icons (right-click for menu)"
+        button.toolTip = "SystemBar — click to toggle (right-click for menu, \(GlobalHotkey.displayName) hotkey)"
+        updateChevronIcon()
+    }
+
+    private func updateChevronIcon() {
+        guard let button = chevron.button else { return }
+        let showWarning: Bool
+        if case .clipped = notchDiagnostics {
+            showWarning = true
+        } else {
+            showWarning = false
+        }
+        button.image = Icons.chevron(collapsed: isCollapsed, warning: showWarning)
     }
 
     private func configureDivider() {
         guard let button = divider.button else { return }
-        let sep = NSImage(systemSymbolName: "line.diagonal", accessibilityDescription: "divider")
-        button.image = sep
-        button.image?.isTemplate = true
+        button.image = Icons.divider(highlighted: false)
         button.appearsDisabled = true
         button.toolTip = "SystemBar divider — ⌘-drag icons to the LEFT to hide them"
     }
 
-    private func applyState() {
-        if isCollapsed {
-            applyCollapsed()
-        } else {
-            divider.length = Self.expandedLength
-        }
-        chevron.button?.image = Icons.chevron(collapsed: isCollapsed)
-        chevron.button?.image?.isTemplate = true
-    }
-
-    /// Expand the divider to push everything on its left off-screen, sizing it to
-    /// the screen the divider currently lives on.
     private func applyCollapsed() {
-        let screen = divider.button?.window?.screen
+        let screen = divider.button?.window?.screen ?? NSScreen.screens.first
         divider.length = Self.collapsedLength(for: screen)
-        chevron.button?.image = Icons.chevron(collapsed: true)
-        chevron.button?.image?.isTemplate = true
+        updateChevronIcon()
     }
 
     // MARK: - Events
 
     @objc private func chevronClicked(_ sender: NSStatusBarButton) {
         let event = NSApp.currentEvent
-        if event?.type == .rightMouseUp {
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
             showMenu()
             return
         }
-        primaryAction()
+        primaryAction(event: event)
     }
 
     private func showMenu() {
+        refreshNotchDiagnostics(force: false)
         let menu = NSMenu()
+
+        let version = SystemBarLogger.appVersion
+        let stateSummary = isCollapsed ? "Collapsed" : "Expanded"
+        let statusLine = notchDiagnostics.isWarning
+            ? "SystemBar v\(version) · \(notchDiagnostics.title)"
+            : "SystemBar v\(version) · \(stateSummary)"
+        let headerItem = NSMenuItem(title: statusLine, action: nil, keyEquivalent: "")
+        headerItem.isEnabled = false
+        menu.addItem(headerItem)
+        menu.addItem(.separator())
+
+        let secondBarItem = makeMenuItem(
+            title: "Show All Icons (Second Bar)",
+            symbol: "rectangle.grid.2x2",
+            action: #selector(openSecondBarMenu)
+        )
+        menu.addItem(secondBarItem)
+
         let toggleTitle = isCollapsed ? "Show Icons in Menu Bar" : "Hide Icons in Menu Bar"
-        menu.addItem(withTitle: toggleTitle, action: #selector(toggle), keyEquivalent: "")
-            .target = self
-        // Always offer the Second Bar — it's the way to see ALL icons (incl.
-        // hidden Control Center items). If Screen Recording isn't granted yet,
-        // opening it will prompt for the permission.
-        menu.addItem(withTitle: "Show All Icons", action: #selector(openSecondBar), keyEquivalent: "")
-            .target = self
+        let toggleItem = makeMenuItem(
+            title: toggleTitle,
+            symbol: isCollapsed ? "eye" : "eye.slash",
+            action: #selector(toggle(_:))
+        )
+        menu.addItem(toggleItem)
+
         menu.addItem(.separator())
-        // When the bar is crowded (or items sit behind the notch) the divider can
-        // be impossible to grab. This temporarily expands the bar AND nudges the
-        // chevron, making the divider easy to find and ⌘-drag.
-        menu.addItem(withTitle: "Reveal Divider to Rearrange", action: #selector(revealDivider), keyEquivalent: "")
-            .target = self
+
+        menu.addItem(makeMenuItem(
+            title: "Reveal Divider to Rearrange",
+            symbol: "arrow.left.and.right",
+            action: #selector(revealDivider)
+        ))
+        menu.addItem(makeMenuItem(
+            title: "Move Chevron Right (Notch-Safe)",
+            symbol: "arrow.right.to.line",
+            action: #selector(resetControlPositions)
+        ))
+
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Setup Guide…", action: #selector(showOnboarding), keyEquivalent: "")
-            .target = self
-        menu.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
-            .target = self
-        menu.addItem(withTitle: "Support SystemBar ☕", action: #selector(support), keyEquivalent: "")
-            .target = self
+
+        menu.addItem(makeMenuItem(
+            title: "Setup Guide\u{2026}",
+            symbol: "book",
+            action: #selector(showOnboardingMenu)
+        ))
+        menu.addItem(makeMenuItem(
+            title: "Settings\u{2026}",
+            symbol: "gearshape",
+            action: #selector(openSettingsMenu),
+            keyEquivalent: ","
+        ))
+        menu.addItem(makeMenuItem(
+            title: "Support SystemBar",
+            symbol: "cup.and.saucer",
+            action: #selector(support)
+        ))
+
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit SystemBar", action: #selector(quit), keyEquivalent: "q")
-            .target = self
-        // Attach the menu and let the status item open it: macOS then positions it
-        // correctly under the bar (the manual popUp(at:) overflowed the top edge,
-        // clipping the first item behind a scroll arrow). Detach afterwards so the
-        // left-click toggle keeps working.
+
+        menu.addItem(makeMenuItem(
+            title: "Quit SystemBar",
+            symbol: "power",
+            action: #selector(quit),
+            keyEquivalent: "q"
+        ))
+
         chevron.menu = menu
         chevron.button?.performClick(nil)
         chevron.menu = nil
     }
 
-    @objc private func openSettings() {
-        settings.show()
+    private func makeMenuItem(
+        title: String,
+        symbol: String,
+        action: Selector,
+        keyEquivalent: String = ""
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
+        item.target = self
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+            item.image = image.withSymbolConfiguration(cfg)
+            item.image?.isTemplate = true
+        }
+        return item
     }
 
-    @objc private func showOnboarding() {
-        onboarding.show()
+    @objc private func openSecondBarMenu() {
+        openSecondBar(anchor: NSApp.currentEvent?.window?.screen ?? chevron.button?.window?.screen)
+    }
+
+    @objc private func openSettingsMenu() {
+        openSettings(on: NSApp.currentEvent?.window?.screen ?? chevron.button?.window?.screen)
+    }
+
+    @objc private func showOnboardingMenu() {
+        showOnboarding(on: NSApp.currentEvent?.window?.screen ?? chevron.button?.window?.screen)
+    }
+
+    private func openSettings(on screen: NSScreen? = nil) {
+        settings.show(on: screen)
+    }
+
+    private func showOnboarding(on screen: NSScreen? = nil) {
+        onboarding.show(on: screen)
     }
 
     @objc private func support() {
         Donate.open()
     }
 
-    /// Make the divider easy to grab. Previously the divider was flashed wide for
-    /// 0.6s while a modal alert ran, so it shrank back before the user could grab
-    /// it ("popup then vanished"). Now we keep the bar expanded AND the divider
-    /// wide for the WHOLE time the instruction sheet is open, and only restore it
-    /// when the user clicks Done — so they have as long as they need to ⌘-drag.
+    /// Keeps the bar expanded AND divider wide/highlighted for the entire time
+    /// the instruction sheet is open, pausing auto-rehide until Done is clicked.
     @objc private func revealDivider() {
-        if isCollapsed { isCollapsed = false }   // expand so nothing is off-screen
-        divider.length = 44                       // stays wide while the sheet is up
+        let wasPaused = isAutoRehidePaused
+        isAutoRehidePaused = true
+        invalidateAutoRehide()
+        setCollapsed(false, scheduleTimer: false)
+
+        divider.length = 44
+        divider.button?.image = Icons.divider(highlighted: true)
+        divider.button?.appearsDisabled = false
 
         let alert = NSAlert()
-        alert.messageText = "Rearrange your icons"
+        alert.messageText = "Rearrange your menu bar icons"
         alert.informativeText = """
-        The divider is now a wide highlighted block ( ╲ ) in the menu bar.
+        The divider is now a wide highlighted icon in the menu bar.
 
-        Hold ⌘ and drag it left or right, past the icons you want to hide. \
-        Everything to the LEFT of it gets hidden when you collapse.
+        Hold ⌘ and drag it left or right past the icons you want to hide. \
+        Everything to the LEFT of it hides when you collapse.
 
-        Take your time — click Done when you're finished.
+        Auto-collapse is paused while this window is open — click Done when finished.
         """
         alert.addButton(withTitle: "Done")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
 
-        // User finished dragging — restore the normal draggable width.
         divider.length = Self.expandedLength
+        divider.button?.image = Icons.divider(highlighted: false)
+        divider.button?.appearsDisabled = true
+        isAutoRehidePaused = wasPaused
+        scheduleAutoRehide()
     }
 
     @objc private func quit() {
-        reveal()
+        prepareForTermination()
         NSApp.terminate(nil)
     }
 }
-

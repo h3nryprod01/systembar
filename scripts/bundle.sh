@@ -31,10 +31,17 @@ fi
 # rebuilds. Ad-hoc signing changes the cdhash every build and wipes them.
 # Priority:
 #   1) SYSTEMBAR_IDENTITY env var (explicit override)
-#   2) the machine's "Apple Development" identity (already present, Apple-trusted)
-#   3) a self-signed "SystemBar Dev" identity if it exists
-#   4) ad-hoc fallback (permissions will reset each build)
+#   2) SYSTEMBAR_RELEASE=1 → "Developer ID Application" with hardened runtime
+#   3) the machine's "Apple Development" identity (keeps local TCC permissions)
+#   4) a self-signed "SystemBar Dev" identity if it exists
+#   5) ad-hoc fallback (permissions will reset each build)
 IDENTITY="${SYSTEMBAR_IDENTITY:-}"
+SIGN_FLAGS=(--force --deep)
+if [ -z "$IDENTITY" ] && [ "${SYSTEMBAR_RELEASE:-0}" = "1" ]; then
+    IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | grep -m1 "Developer ID Application" | sed -E 's/.*"(.*)"/\1/')"
+    SIGN_FLAGS+=(--options runtime --timestamp)
+fi
 if [ -z "$IDENTITY" ]; then
     IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
         | grep -m1 "Apple Development" | sed -E 's/.*"(.*)"/\1/')"
@@ -45,7 +52,7 @@ fi
 
 if [ -n "$IDENTITY" ]; then
     echo "▸ Signing with \"$IDENTITY\"…"
-    codesign --force --deep --sign "$IDENTITY" "$APP"
+    codesign "${SIGN_FLAGS[@]}" --sign "$IDENTITY" "$APP"
 else
     echo "▸ Ad-hoc signing (no stable identity found; permissions will reset each build)…"
     codesign --force --deep --sign - "$APP"

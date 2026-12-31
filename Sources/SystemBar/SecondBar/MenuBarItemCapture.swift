@@ -1,28 +1,38 @@
 import ScreenCaptureKit
 import AppKit
+import CoreGraphics
 
-/// Captures the real on-screen image of individual menu-bar items using
-/// ScreenCaptureKit.
+/// Captures crisp images for menu-bar items on macOS 26 (Tahoe).
 ///
-/// This is the only way to render an accurate icon for items owned by
-/// Control Center (WiFi, Bluetooth, Sound, …) — they all share one process, so
-/// the app-icon approach collapses them into identical glyphs. Capturing each
-/// item's window content gives the true picture. Requires Screen Recording.
+/// Strategy (verified against macOS 26.5.1):
+/// 1. Try per-window `SCScreenshotManager.captureImage` concurrently and
+///    validate that the returned bitmap actually contains non-zero alpha pixels
+///    (on macOS 26 several third-party status items return 100% transparent
+///    buffers from single-window capture even while visible!).
+/// 2. For any remaining on-screen, non-notched item, crop its exact live pixels
+///    from a single 1-shot capture of that display's top menu bar strip.
+/// 3. Items still missing (e.g. off-screen/notched windows returning `-3811`)
+///    are left omitted so the UI cleanly renders their real app icon fallback.
 enum MenuBarItemCapture {
-    /// Capture an image for each item, keyed by its window id. Items whose
-    /// windows can't be matched or captured are simply omitted.
-    static func captureImages(for items: [MenuBarItem]) async -> [CGWindowID: NSImage] {
-        guard ScreenRecordingPermission.isGranted else { return [:] }
+    struct CaptureResult: Sendable {
+        let images: [CGWindowID: NSImage]
+        /// Window IDs cropped from the display menu bar strip (carry wallpaper backdrop).
+        let stripBackedIDs: Set<CGWindowID>
+    }
+
+    static func captureImages(for items: [MenuBarItem], targetScreenFrame: CGRect? = nil) async -> CaptureResult {
+        guard ScreenRecordingPermission.isGranted, !items.isEmpty else {
+            return CaptureResult(images: [:], stripBackedIDs: [])
+        }
 
         let content: SCShareableContent
         do {
-            // onScreenWindowsOnly: false → also captures items SystemBar has
-            // pushed off the left edge while collapsed.
             content = try await SCShareableContent.excludingDesktopWindows(
                 false, onScreenWindowsOnly: false
             )
         } catch {
-            return [:]
+            await SystemBarLogger.log("SCShareableContent failed: \(error.localizedDescription)", level: "WARN")
+            return CaptureResult(images: [:], stripBackedIDs: [])
         }
 
         let windowsByID = Dictionary(
@@ -30,16 +40,41 @@ enum MenuBarItemCapture {
             uniquingKeysWith: { first, _ in first }
         )
 
-        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let screenInfo: [(frame: CGRect, scale: CGFloat, displayID: CGDirectDisplayID?)] = await MainActor.run {
+            NSScreen.screens.map { s in
+                let num = s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+                return (s.frame, s.backingScaleFactor, num.map { CGDirectDisplayID($0.uint32Value) })
+            }
+        }
+        let defaultScale = screenInfo.first?.scale ?? 2.0
 
-        var result: [CGWindowID: NSImage] = [:]
-        for item in items {
+        let targetScreenInfo: (frame: CGRect, scale: CGFloat, displayID: CGDirectDisplayID?)? = {
+            if let targetScreenFrame {
+                return screenInfo.first(where: { abs($0.frame.minX - targetScreenFrame.minX) < 1 && abs($0.frame.maxY - targetScreenFrame.maxY) < 1 })
+            }
+            return screenInfo.first
+        }()
+
+        // Tier 1: Single-window capture for items currently on-screen with alpha
+        // validation (off-screen/notched windows return SCStreamError -3811 on
+        // macOS 26, so skip them and let the UI render crisp app icons).
+        let isCurrentlyOnScreen: (MenuBarItem) -> Bool = { item in
+            if let info = targetScreenInfo {
+                return item.frame.maxX > info.frame.minX && item.frame.minX < info.frame.maxX
+            }
+            return screenInfo.contains(where: { item.frame.intersects($0.frame) })
+        }
+
+        var resultImages: [CGWindowID: NSImage] = [:]
+        var stripBackedIDs: Set<CGWindowID> = []
+
+        for item in items where item.placement == .visible && item.isOnscreen && isCurrentlyOnScreen(item) {
             guard let scWindow = windowsByID[item.id] else { continue }
-
+            let scale = screenInfo.first(where: { $0.frame.intersects(item.frame) })?.scale ?? defaultScale
             let filter = SCContentFilter(desktopIndependentWindow: scWindow)
             let config = SCStreamConfiguration()
-            config.width = max(1, Int(scWindow.frame.width * scale))
-            config.height = max(1, Int(scWindow.frame.height * scale))
+            config.width = max(1, Int((scWindow.frame.width * scale).rounded()))
+            config.height = max(1, Int((scWindow.frame.height * scale).rounded()))
             config.showsCursor = false
             config.ignoreShadowsSingleWindow = true
 
@@ -48,12 +83,100 @@ enum MenuBarItemCapture {
                     contentFilter: filter,
                     configuration: config
                 )
-                let size = NSSize(width: scWindow.frame.width, height: scWindow.frame.height)
-                result[item.id] = NSImage(cgImage: cgImage, size: size)
+                guard hasVisiblePixels(cgImage) else { continue }
+                resultImages[item.id] = NSImage(
+                    cgImage: cgImage,
+                    size: NSSize(width: scWindow.frame.width, height: scWindow.frame.height)
+                )
             } catch {
                 continue
             }
         }
-        return result
+
+        let singleCount = resultImages.count
+
+        // Tier 2: 1-shot menu bar strip crop for on-screen items whose
+        // individual window capture failed or returned empty transparent pixels.
+        let missingOnScreen = items.filter {
+            resultImages[$0.id] == nil && $0.placement == .visible && $0.isOnscreen && isCurrentlyOnScreen($0)
+        }
+        var stripCount = 0
+
+        if !missingOnScreen.isEmpty {
+
+            if let info = targetScreenInfo,
+               let targetDisplayID = info.displayID,
+               let scDisplay = content.displays.first(where: { $0.displayID == targetDisplayID }) {
+                let mainHeight = screenInfo.first?.frame.height ?? info.frame.height
+                let barHeight = max(34, missingOnScreen.map(\.frame.height).max() ?? 34)
+                let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+                let config = SCStreamConfiguration()
+                config.sourceRect = CGRect(x: 0, y: 0, width: info.frame.width, height: barHeight)
+                config.width = max(1, Int((info.frame.width * info.scale).rounded()))
+                config.height = max(1, Int((barHeight * info.scale).rounded()))
+                config.showsCursor = false
+
+                if let stripCG = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) {
+                    let pxPerPtX = CGFloat(stripCG.width) / info.frame.width
+                    let pxPerPtY = CGFloat(stripCG.height) / barHeight
+
+                    for item in missingOnScreen {
+                        let localX = item.frame.origin.x - info.frame.origin.x
+                        let topY = mainHeight - item.frame.maxY
+                        guard localX >= 0, localX + item.frame.width <= info.frame.width + 2,
+                              topY >= 0, topY + item.frame.height <= barHeight + 2 else { continue }
+
+                        let cropRect = CGRect(
+                            x: localX * pxPerPtX,
+                            y: topY * pxPerPtY,
+                            width: item.frame.width * pxPerPtX,
+                            height: item.frame.height * pxPerPtY
+                        ).integral.intersection(CGRect(x: 0, y: 0, width: stripCG.width, height: stripCG.height))
+
+                        if cropRect.width >= 4, cropRect.height >= 4,
+                           let cropped = stripCG.cropping(to: cropRect),
+                           hasVisiblePixels(cropped) {
+                            resultImages[item.id] = NSImage(cgImage: cropped, size: item.frame.size)
+                            stripBackedIDs.insert(item.id)
+                            stripCount += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        let fallbackCount = max(0, items.count - resultImages.count)
+        await SystemBarLogger.log("Captured \(resultImages.count)/\(items.count) menu bar icons (window=\(singleCount), stripCrop=\(stripCount), appFallback=\(fallbackCount))")
+        return CaptureResult(images: resultImages, stripBackedIDs: stripBackedIDs)
+    }
+
+    /// Returns true if the image contains meaningful non-transparent pixels.
+    private static func hasVisiblePixels(_ cgImage: CGImage) -> Bool {
+        let sampleW = min(cgImage.width, 40)
+        let sampleH = min(cgImage.height, 24)
+        guard sampleW > 0, sampleH > 0 else { return false }
+
+        var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleW,
+            height: sampleH,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return true
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+
+        var nonZero = 0
+        for i in stride(from: 3, to: pixels.count, by: 4) {
+            if pixels[i] > 12 {
+                nonZero += 1
+                if nonZero >= 4 { return true }
+            }
+        }
+        return false
     }
 }

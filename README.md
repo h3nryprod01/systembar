@@ -4,87 +4,55 @@
   <img src="docs/images/hero.svg" alt="SystemBar" width="100%">
 </p>
 
-A tidy, transparent menu-bar manager for macOS. Collapse the clutter, reveal what
-you need, and see *every* icon — including hidden Control Center items — in a
-floating, notch-safe panel.
+A tidy, transparent menu-bar manager for macOS — now upgraded to **v2.0.0** for macOS 26 (Tahoe), notched MacBooks, and multi-display setups.
 
 ![Platform](https://img.shields.io/badge/macOS-14%2B-blue?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.0.0-0A84FF?style=flat-square)
 ![Swift](https://img.shields.io/badge/Swift-6-orange?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPLv3-green?style=flat-square)
 [![Sponsor](https://img.shields.io/badge/%E2%98%95-Support-pink?style=flat-square)](https://paypal.me/CuongNguyen557)
 
-> Built because the MacBook notch keeps swallowing menu-bar icons and the menu
-> bar gets cluttered fast. SystemBar is free, open source, and keeps Screen
-> Recording strictly opt-in.
+> Built because the MacBook notch swallows menu-bar icons and crowded bars get out of hand fast. SystemBar is free, open source, local-only, and keeps Screen Recording strictly opt-in.
 
-## Screenshots
+## What's New in v2.0.0
 
-**Collapse the clutter** — one click hides everything left of the divider:
+- **macOS 26 (Tahoe) Control Center Awareness** — Properly resolves real app names and icons when status items are hosted under `Control Center`, accurately excludes SystemBar's own items, and handles wide tickers/clocks.
+- **Notch Auto-Rescue & Diagnostics** — Automatically keeps SystemBar's chevron visible beside Control Center on notched MacBooks (`autoRescueFromNotch`, default on) while preserving your divider arrangement, plus one-click **Move Chevron Right (Notch-Safe)**.
+- **External-Display Click-Through** — Items hidden or clipped behind the notch on the primary display automatically route clicks to their live replica on a connected non-notched monitor.
+- **Modern Floating Second Bar** — Frosted-glass panel with instant search, filter pills (`All` / `Hidden` / `Visible` / `System`), cyan/orange badges for hidden & notched items, display switcher, hover preview bar, and full keyboard navigation (`↑↓←→`, `↩`, `Esc`).
+- **Tabbed Settings & Updated Setup Guide** — Clean **General**, **Second Bar**, **Permissions**, and **About** tabs with live hotkey (`Active` / `Conflict`), `SMAppService` approval status, notch clearance, and auto-refreshing permissions.
+- **Primary Click Mode** — Choose whether clicking the chevron / pressing `⌃⌥⌘B` collapses in place **or** opens Second Bar directly.
+- **Reliability & Race Fixes** — Fixed first-launch onboarding bug, `GlobalHotkey` handler leak, async Second Bar show/hide race, auto-rehide modal/hover races, per-display capture scaling, and added rotating diagnostic logs (`~/Library/Logs/SystemBar/systembar.log`).
 
-<img src="docs/images/before-after.svg" alt="Before and after collapsing" width="100%">
-
-**Show All Icons** — a floating, notch-safe panel lists every status item, hidden and visible, with their real captured images:
-
-<img src="docs/images/second-bar.svg" alt="Show All Icons panel" width="100%">
-
-> Illustrations above are diagrams; a real screen-recorded GIF will replace them in a later release.
-
-## Features
-
-- **Collapse & reveal** menu-bar icons with one click (or `⌃⌥⌘B`) — the proven
-  expanding-separator trick, no special permissions needed.
-- **Show All Icons** — a floating panel that lists *every* status item, hidden
-  and visible, with their real captured images. Notch-safe (it's its own window).
-- **Auto-collapse** again after a configurable delay (default 10s).
-- **Global hotkey**, **launch at login**, **per-screen** aware.
-- **Stable code signing** so granted permissions survive every rebuild.
-
-## Install
-
-### Homebrew (recommended)
+## Build from Source
 
 ```sh
-brew install --cask systembar
+./scripts/bundle.sh            # → build/SystemBar.app (Apple Development signed)
+open build/SystemBar.app
 ```
 
-### Manual
-
-Download `SystemBar.app` from [Releases](../../releases), move it to
-`/Applications`, and open it.
+Requires Swift 6 / Xcode 26+, macOS 14+. Zero external dependencies.
 
 ## Permissions
 
 | Feature | Permission | Why |
 |---|---|---|
-| Collapse / reveal | none | expanding-separator trick |
-| List items in the panel | none | reads the public window list |
-| Capture real icon images | Screen Recording | the only way to image another app's status item; **opt-in**, only for the panel |
-| Click an item from the panel | Accessibility | synthesizes a click into the owning app |
+| Collapse / reveal | None | Expanding-separator technique |
+| List & search items in Second Bar | None | Reads window metadata (`CGWindowListCopyWindowInfo`) |
+| Live captured icon images | Screen Recording | Opt-in; falls back to app icons when off |
+| Click an item from Second Bar | Accessibility | Posts a synthetic click to the real status item |
 
-## How collapsing works
+## Logs & Project Docs
 
-macOS has **no public API** to hide another app's menu-bar icon. The only working
-technique is the *expanding separator*:
-SystemBar adds a divider; you ⌘-drag it to the right, past the icons you want to
-hide; collapsing expands the divider so everything to its left slides off-screen.
-
-> Note: Control Center items (Wi-Fi, Battery, Sound…) can't always be dragged
-> past, so use **Show All Icons** to see and click those.
-
-## Build from source
-
-```sh
-./scripts/bundle.sh            # → build/SystemBar.app (Apple-Development signed)
-open build/SystemBar.app
-```
-
-Swift 6 / Xcode 26+, macOS 14+. No external dependencies.
+- [Architecture.md](Architecture.md) — Module layout, macOS 26 scanning, notch recovery, concurrency safety
+- [Features.md](Features.md) — Complete v2.0.0 feature breakdown
+- [Checklist.md](Checklist.md) — Audit, build, and QA checklist
+- Runtime logs: `~/Library/Logs/SystemBar/systembar.log` and `~/Library/Caches/SystemBar-startup.log`
+- Local QA & build logs: `logs/`
 
 ## Support
 
-SystemBar is free and will stay free. If it earns a spot in your menu bar,
-[☕ buy me a coffee](https://paypal.me/CuongNguyen557) — it keeps the
-project going. Thank you!
+SystemBar is free and will stay free. If it earns a spot in your menu bar, [☕ buy me a coffee](https://paypal.me/CuongNguyen557).
 
 ## License
 

@@ -1,16 +1,47 @@
 import AppKit
 import Carbon.HIToolbox
 
-/// Registers a single global hotkey (⌥⌘Space) via the Carbon Hot Key API.
+enum HotkeyStatus: Equatable {
+    case disabled
+    case registered
+    case conflict(OSStatus)
+
+    var label: String {
+        switch self {
+        case .disabled: return "Off"
+        case .registered: return "Active"
+        case .conflict(let code): return "Conflict (\(code))"
+        }
+    }
+
+    var shortLogDescription: String {
+        switch self {
+        case .disabled: return "disabled"
+        case .registered: return "registered(\(GlobalHotkey.displayName))"
+        case .conflict(let code): return "conflict(\(code))"
+        }
+    }
+}
+
+/// Registers a single global hotkey (⌃⌥⌘B) via the Carbon Hot Key API.
 ///
-/// Carbon hotkeys need no extra permissions and work system-wide even when
-/// SystemBar isn't frontmost — unlike an `NSEvent` global monitor, which would
-/// require Accessibility. We keep it to one fixed combo to stay simple.
+/// Carbon hotkeys require no Accessibility permission and work system-wide even
+/// when SystemBar isn't frontmost.
 @MainActor
 final class GlobalHotkey {
     private var ref: EventHotKeyRef?
     private var handler: EventHandlerRef?
     private let onFire: () -> Void
+
+    private(set) var status: HotkeyStatus = .disabled {
+        didSet {
+            guard status != oldValue else { return }
+            onStatusChange?(status)
+            NotificationCenter.default.post(name: .systemBarDiagnosticsChanged, object: nil)
+        }
+    }
+
+    var onStatusChange: ((HotkeyStatus) -> Void)?
 
     // ⌃⌥⌘B — avoids ⌥⌘Space (Finder search) and other common system combos.
     private static let keyCode = UInt32(kVK_ANSI_B)
@@ -22,21 +53,24 @@ final class GlobalHotkey {
         self.onFire = onFire
     }
 
-    static let displayName = "⌃⌥⌘B"
+    nonisolated static let displayName = "⌃⌥⌘B"
     var description: String { Self.displayName }
 
     @discardableResult
     func register() -> Bool {
-        guard ref == nil else { return true }
+        guard ref == nil else {
+            status = .registered
+            return true
+        }
 
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
 
-        // Pass `self` to the C callback via the userData pointer.
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, userData -> OSStatus in
+        var installedHandler: EventHandlerRef?
+        let installStatus = InstallEventHandler(GetApplicationEventTarget(), { _, event, userData -> OSStatus in
             guard let userData, let event else { return noErr }
             var hkID = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject),
@@ -47,27 +81,60 @@ final class GlobalHotkey {
                 Task { @MainActor in me.onFire() }
             }
             return noErr
-        }, 1, &eventType, selfPtr, &handler)
+        }, 1, &eventType, selfPtr, &installedHandler)
 
-        let hkID = EventHotKeyID(signature: Self.signature, id: Self.id)
-        let status = RegisterEventHotKey(Self.keyCode, Self.modifiers,
-                                         hkID, GetApplicationEventTarget(), 0, &ref)
-        if status != noErr {
-            NSLog("SystemBar: hotkey registration failed (status \(status)) for \(description)")
+        guard installStatus == noErr else {
+            SystemBarLogger.log("Failed to install Carbon event handler (status \(installStatus))", level: "ERROR")
+            status = .conflict(installStatus)
             return false
         }
+        self.handler = installedHandler
+
+        let hkID = EventHotKeyID(signature: Self.signature, id: Self.id)
+        var hotKeyRef: EventHotKeyRef?
+        let registerStatus = RegisterEventHotKey(
+            Self.keyCode,
+            Self.modifiers,
+            hkID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
+
+        guard registerStatus == noErr, let hotKeyRef else {
+            // Avoid leaking the Carbon handler when registration fails (v0.2.0 bug).
+            if let handler {
+                RemoveEventHandler(handler)
+                self.handler = nil
+            }
+            SystemBarLogger.log("Hotkey registration failed (status \(registerStatus)) for \(description)", level: "WARN")
+            status = .conflict(registerStatus)
+            return false
+        }
+
+        self.ref = hotKeyRef
+        self.status = .registered
+        SystemBarLogger.log("Global hotkey registered: \(description)")
         return true
     }
 
     func unregister() {
-        if let ref { UnregisterEventHotKey(ref); self.ref = nil }
-        if let handler { RemoveEventHandler(handler); self.handler = nil }
+        if let ref {
+            UnregisterEventHotKey(ref)
+            self.ref = nil
+        }
+        if let handler {
+            RemoveEventHandler(handler)
+            self.handler = nil
+        }
+        status = .disabled
     }
 
     func setEnabled(_ enabled: Bool) {
-        if enabled { register() } else { unregister() }
+        if enabled {
+            register()
+        } else {
+            unregister()
+        }
     }
-    // No deinit cleanup: the single GlobalHotkey lives for the whole app
-    // lifetime, and Swift 6 forbids touching these non-Sendable Carbon refs from
-    // a nonisolated deinit. Call unregister() explicitly if ever needed.
 }

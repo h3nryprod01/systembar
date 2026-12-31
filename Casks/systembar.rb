@@ -1,11 +1,11 @@
 cask "systembar" do
-  version "0.2.0"
-  sha256 "eb068b0c8d172cbe190bc4d34ba3b4ae15d8708386e79423e10324f447e65259"
+  version "2.0.0"
+  sha256 "7ab664f80db9f916f9fc23c0783c569b58991d9b604033cd538b8abdb2354d47"
 
   url "https://github.com/h3nryprod01/systembar/releases/download/v#{version}/SystemBar.zip"
   name "SystemBar"
-  desc "Tidy, transparent menu-bar manager — collapse, reveal, and see every icon"
-  homepage "https://github.com/h3nryprod01/systembar"
+  desc "Tidy, transparent menu-bar manager — collapse, auto-rescue past the notch, and see every icon"
+  homepage "https://pocketdelta.fun/en/apps/systembar/"
 
   depends_on macos: ">= :sonoma"
 
@@ -14,5 +14,6 @@ cask "systembar" do
   zap trash: [
     "~/Library/Preferences/com.systembar.app.plist",
     "~/Library/Caches/SystemBar-startup.log",
+    "~/Library/Logs/SystemBar",
   ]
 end
