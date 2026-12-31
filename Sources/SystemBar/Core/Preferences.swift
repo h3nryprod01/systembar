@@ -54,6 +54,9 @@ final class Preferences {
     let isFirstLaunch: Bool
 
     private init() {
+        let d = UserDefaults.standard
+        isFirstLaunch = !d.bool(forKey: Key.hasLaunchedBefore)
+        d.set(true, forKey: Key.hasLaunchedBefore)
         defaults.register(defaults: [
             Key.startCollapsed: true,
             Key.hotkeyEnabled: true,

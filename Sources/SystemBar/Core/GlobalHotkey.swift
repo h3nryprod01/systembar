@@ -76,7 +76,7 @@ final class GlobalHotkey {
             GetEventParameter(event, EventParamName(kEventParamDirectObject),
                               EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &hkID)
-            if hkID.id == GlobalHotkey.id {
+            if hkID.signature == GlobalHotkey.signature && hkID.id == GlobalHotkey.id {
                 let me = Unmanaged<GlobalHotkey>.fromOpaque(userData).takeUnretainedValue()
                 Task { @MainActor in me.onFire() }
             }

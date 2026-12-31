@@ -8,8 +8,11 @@ cask "systembar" do
   homepage "https://pocketdelta.fun/en/apps/systembar/"
 
   depends_on macos: ">= :sonoma"
+  depends_on arch: :arm64
 
   app "SystemBar.app"
+
+  uninstall quit: "com.systembar.app"
 
   zap trash: [
     "~/Library/Preferences/com.systembar.app.plist",
