@@ -14,7 +14,10 @@ import CoreGraphics
 /// 3. Items still missing (e.g. off-screen/notched windows returning `-3811`)
 ///    are left omitted so the UI cleanly renders their real app icon fallback.
 enum MenuBarItemCapture {
-    struct CaptureResult: Sendable {
+    /// Immutable newly-created `NSImage` bitmaps transferred once to `@MainActor`.
+    /// `@unchecked Sendable` keeps Xcode 16 (macOS 15 SDK) Swift 6 builds green
+    /// alongside Xcode 26 where `NSImage` conforms to `Sendable`.
+    struct CaptureResult: @unchecked Sendable {
         let images: [CGWindowID: NSImage]
         /// Window IDs cropped from the display menu bar strip (carry wallpaper backdrop).
         let stripBackedIDs: Set<CGWindowID>
