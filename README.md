@@ -4,16 +4,24 @@
   <img src="docs/images/hero.svg" alt="SystemBar" width="100%">
 </p>
 
-A tidy, transparent menu-bar manager for macOS — **v2.0.3**, built for macOS 26 (Tahoe), notched MacBooks, and multi-display setups.
+A tidy, transparent menu-bar manager for macOS — **v2.1.0**, built for macOS 26 (Tahoe), notched MacBooks, and multi-display setups.
 
 ![Platform](https://img.shields.io/badge/macOS-14%2B-blue?style=flat-square)
 ![Arch](https://img.shields.io/badge/Apple%20Silicon-arm64-blue?style=flat-square)
-![Version](https://img.shields.io/badge/version-2.0.3-0A84FF?style=flat-square)
+![Version](https://img.shields.io/badge/version-2.1.0-0A84FF?style=flat-square)
 ![Swift](https://img.shields.io/badge/Swift-6-orange?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPLv3-green?style=flat-square)
 [![Sponsor](https://img.shields.io/badge/%E2%98%95-Support-pink?style=flat-square)](https://paypal.me/CuongNguyen557)
 
-> Built because the MacBook notch swallows menu-bar icons and crowded bars get out of hand fast. SystemBar is free, open source, local-only, and keeps Screen Recording strictly opt-in.
+> Built because the MacBook notch swallows menu-bar icons and crowded bars get out of hand fast. SystemBar is free, open source (GPLv3), local-only, and keeps Screen Recording strictly opt-in.
+
+## What's New in v2.1.0
+
+- **Zero-freeze off-main-thread Accessibility sweep** — `MenuBarAXResolver` now runs `AXExtrasMenuBar` scans on a background worker with per-app and per-child deadlines plus short transient backoff, so slow apps never freeze the UI or starve later apps.
+- **Smart auto-collapse** — Defers auto-collapse while another app's menu or newly opened status-bar popover is active (ignoring pre-existing persistent overlays and capping deferral so stuck windows never stall the timer) or while your pointer hovers the menu bar, then restarts a fresh idle delay once clear.
+- **Reliable user-initiated collapse & cursor restoration** — Clicking Collapse when the chevron sits left of the divider always rescues the chevron right instead of silently aborting, manual **Move Chevron Right** upgrades any pending auto-rescue, and synthetic click-through restores your mouse cursor cleanly after clicking.
+- **Memory-safe icon capture & async logging** — Replaced the bitmap alpha check with CoreGraphics-owned memory (`withExtendedLifetime`, zero escaping stack pointers) and moved rotating file logs off the main thread.
+- **Live Onboarding permissions, VoiceOver traits & CI** — Onboarding permission pills refresh live with one-click **Grant…** actions, Second Bar tiles expose selection state to VoiceOver, GPLv3 `LICENSE` is bundled inside `SystemBar.app`, and GitHub Actions CI runs `swift test` and `-warnings-as-errors` on `main`, pull requests, and release tags.
 
 ## What's New in v2.0.3
 
@@ -64,7 +72,7 @@ open build/SystemBar.app
 swift test                     # unit tests
 ```
 
-Requires Swift 6 / Xcode 26+, macOS 14+. Zero external dependencies.
+Requires Swift 6 / Xcode 16+, macOS 14+. Zero external dependencies.
 
 ## Permissions
 
@@ -72,23 +80,28 @@ Requires Swift 6 / Xcode 26+, macOS 14+. Zero external dependencies.
 |---|---|---|
 | Collapse / reveal | None | Expanding-separator technique |
 | List items in Second Bar | None | Reads window metadata (`CGWindowListCopyWindowInfo`) |
-| App names, app icons & search by name | None on macOS 14/15; **Screen Recording on macOS 26** | macOS 26 hosts every item under Control Center and withholds item names without it |
-| Live captured icon images | Screen Recording | Opt-in |
-| Click an item from Second Bar | Accessibility | Posts a synthetic click to the real status item |
+| Third-party app names & icons | None on macOS 14/15; **Accessibility** (single-display) or **Screen Recording** (dual-display) on macOS 26 | macOS 26 hosts status items under Control Center; `AXExtrasMenuBar` resolves real app owners even on a single display |
+| Apple system-item names & live captured icon images | Screen Recording | Opt-in; unlocks live icon bitmaps and Control Center window names on macOS 26 |
+| Click an item from Second Bar (including `In Notch` items) | Accessibility | Posts a synthetic click or invokes `AXPress` / `AXShowMenu` directly on the status item |
 
-Without Screen Recording, macOS 14/15 falls back to app icons, and Apple's own Control Center items (Wi-Fi, Battery…) are labelled `System Item`. On macOS 26 most tiles show a generic icon labelled `Menu Bar Item`; collapsing, notch auto-rescue, and clicking tiles still work.
+Without Screen Recording, macOS 14/15 falls back to app icons, and on macOS 26 third-party apps still resolve their names and app icons via Accessibility when granted (otherwise unnamed items show as `Menu Bar Item`); collapsing, notch auto-rescue, and clicking tiles still work.
+
+## Compatibility Notes
+
+- **Verified live on:** macOS 26 (Tahoe) on Apple Silicon (single notched MacBook display and dual-display setups).
+- **Supported & unit-tested (not live-verified on physical hardware):** macOS 14 (Sonoma) / macOS 15 (Sequoia), macOS 26 with Screen Recording revoked, and vertically stacked display topologies.
 
 ## Logs & Project Docs
 
 - [Architecture.md](Architecture.md) — Module layout, macOS 26 scanning, notch recovery, concurrency safety
-- [Features.md](Features.md) — Complete v2.0.3 feature breakdown
+- [Features.md](Features.md) — Complete v2.1.0 feature breakdown
 - [Checklist.md](Checklist.md) — Audit, build, and QA checklist
+- [SECURITY.md](SECURITY.md) — Security policy and privacy model
 - Runtime logs: `~/Library/Logs/SystemBar/systembar.log` and `~/Library/Caches/SystemBar-startup.log` (local only; clicks are logged as window IDs and coordinates, never app names)
-- Local QA & build logs: `logs/`
 
 ## Support
 
-SystemBar is free and will stay free. If it earns a spot in your menu bar, [☕ buy me a coffee](https://paypal.me/CuongNguyen557).
+The GitHub open-source release of SystemBar is free under GPLv3 and will stay free. If it earns a spot in your menu bar, [☕ buy me a coffee](https://paypal.me/CuongNguyen557).
 
 ## License
 

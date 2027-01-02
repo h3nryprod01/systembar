@@ -1,4 +1,4 @@
-# SystemBar v2.0.3 Architecture
+# SystemBar v2.1.0 Architecture
 
 SystemBar is a native macOS menu-bar manager (`LSUIElement` accessory app, zero external dependencies, Swift 6 / AppKit + SwiftUI, macOS 14+, Apple Silicon / arm64).
 
@@ -10,27 +10,28 @@ Sources/SystemBar/
 ├── AppDelegate.swift                    # Startup diagnostics, lifecycle & safe reveal on exit
 ├── Core/
 │   ├── ControlItemManager.swift         # Owns chevron + divider NSStatusItems, menu, notch recovery, auto-rehide
+│   ├── ControlStateMachine.swift        # Pure, clock-injectable state machine for collapse, auto-rehide & rescue lifecycle
 │   ├── GlobalHotkey.swift               # Carbon hotkey (⌃⌥⌘B) with conflict status & leak-free teardown
 │   ├── Icons.swift                      # Consistently sized SF Symbols (template + clipped warning tint)
 │   ├── Preferences.swift                # UserDefaults wrapper, one-shot isFirstLaunch flag, chevron position
-│   └── SystemBarLogger.swift            # Rotating runtime logger + legacy startup cache snapshot
+│   └── SystemBarLogger.swift            # Async off-main-thread rotating runtime logger + startup cache snapshot
 ├── SecondBar/
 │   ├── MenuBarLogic.swift               # Pure, unit-tested rules: identity, geometry, notch clearance, replica & AX matching, keys
-│   ├── MenuBarAXResolver.swift          # Cached AXExtrasMenuBar owner resolver & direct AXPress for single-display notched items
+│   ├── MenuBarAXResolver.swift          # Off-main-thread AXExtrasMenuBar resolver, external popover detector & direct AXPress
 │   ├── MenuBarScanner.swift             # Window-list reader that feeds MenuBarLogic and builds MenuBarItems
-│   ├── MenuBarItemCapture.swift         # ScreenCaptureKit single-window capture with per-display Retina scale
-│   ├── MenuBarActivator.swift           # Accessibility click-through using fresh windowID scan + logging
+│   ├── MenuBarItemCapture.swift         # ScreenCaptureKit capture (window + strip crop) with cancellation & safe bitmap checks
+│   ├── MenuBarActivator.swift           # Accessibility click-through (cursor restore) + direct AXPress fallback
 │   ├── ScreenRecordingPermission.swift  # Opt-in Screen Recording helper & Settings deep link
-│   ├── SecondBarPanel.swift             # FloatingSecondBarPanel, presentation token, key/click monitors, clamping
-│   └── SecondBarView.swift              # Frosted-glass icon grid, search, filter pills, badges, keyboard nav
+│   ├── SecondBarPanel.swift             # FloatingSecondBarPanel, cancellation task, display change observer, clamping
+│   └── SecondBarView.swift              # Frosted-glass icon grid, search, filter pills, badges, keyboard nav, VoiceOver traits
 └── Settings/
     ├── SettingsWindowController.swift   # Lazy NSWindow controller for tabbed Settings
     ├── SettingsView.swift               # General / Second Bar / Permissions / About tabs + live diagnostics
-    ├── OnboardingWindow.swift           # First-run & reusable Setup Guide with live permission badges
+    ├── OnboardingWindow.swift           # First-run & reusable Setup Guide with live interactive permission pills
     ├── LaunchAtLogin.swift              # SMAppService wrapper surfacing .requiresApproval state
     └── Donate.swift                     # Support link helper
 
-Tests/SystemBarTests/                    # `swift test`; no WindowServer needed
+Tests/SystemBarTests/                    # `swift test`; deterministic, no WindowServer needed
 ```
 
 ## Key Flows
@@ -70,10 +71,11 @@ Tests/SystemBarTests/                    # `swift test`; no WindowServer needed
 
 ### 6. Logging & Diagnostics
 - Clicks are logged by window ID and coordinates only, never by app name.
+- Logging runs off `@MainActor` on a dedicated serial `.utility` queue (`SystemBarLogger.flush()` drains pending writes on exit).
 - Runtime log: `~/Library/Logs/SystemBar/systembar.log` (rotates at 512 KB → `systembar.log.1`).
 - Startup cache snapshot: `~/Library/Caches/SystemBar-startup.log` (retained for compatibility with Homebrew cask `zap`).
-- Repo QA & build artifacts: `logs/`.
 
-### 7. Code Signing & TCC Persistence
+### 7. Code Signing, Release Automation & TCC Persistence
 - `SYSTEMBAR_RELEASE=1` requires an installed Developer ID Application identity, including for a `SYSTEMBAR_IDENTITY` override, and exits with an error before building otherwise.
-- `scripts/bundle.sh` signs `build/SystemBar.app` with `Apple Development` (or `SYSTEMBAR_IDENTITY` / `SystemBar Dev` / ad-hoc fallback) so Accessibility and Screen Recording permissions persist across rebuilds.
+- `scripts/bundle.sh` bundles `LICENSE` into `Contents/Resources/` and signs `build/SystemBar.app` without deprecated `--deep` using `Apple Development` (or `SYSTEMBAR_IDENTITY` / `SystemBar Dev` / ad-hoc fallback) so Accessibility and Screen Recording permissions persist across rebuilds.
+- `scripts/release.sh` builds a Developer ID release, submits to Apple Notary, staples, packages a clean `SystemBar.zip` (`COPYFILE_DISABLE=1`, zero `._*`), and verifies `codesign`, `stapler`, and `spctl` after unzipping.

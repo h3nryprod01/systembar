@@ -44,23 +44,27 @@ SSL=/usr/bin/openssl
 
 "$SSL" req -x509 -newkey rsa:2048 -nodes \
     -keyout "$TMP/key.pem" -out "$TMP/cert.pem" \
-    -days 3650 -config "$TMP/cfg" >/dev/null 2>&1
+    -days 3650 -config "$TMP/cfg" >/dev/null
 
 # LibreSSL ignores -passout and prompts; feed it two empty lines instead.
 printf '\n\n' | "$SSL" pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
-    -out "$TMP/identity.p12" -name "$IDENTITY" >/dev/null 2>&1
+    -out "$TMP/identity.p12" -name "$IDENTITY" >/dev/null
 
 # Import into the login keychain and allow codesign to use it without prompting.
 security import "$TMP/identity.p12" -k ~/Library/Keychains/login.keychain-db \
-    -P "" -T /usr/bin/codesign >/dev/null 2>&1
+    -P "" -T /usr/bin/codesign >/dev/null
 
 # Trust the cert for code signing.
-security add-trusted-cert -d -r trustAsRoot \
-    -p codeSign -k ~/Library/Keychains/login.keychain-db "$TMP/cert.pem" >/dev/null 2>&1 || true
+if ! security add-trusted-cert -d -r trustAsRoot \
+    -p codeSign -k ~/Library/Keychains/login.keychain-db "$TMP/cert.pem" >/dev/null; then
+    echo "⚠ Could not automatically mark \"$IDENTITY\" trusted for code signing; trust it in Keychain Access if codesign prompts." >&2
+fi
 
 # Let codesign read the key without an interactive prompt.
-security set-key-partition-list -S apple-tool:,apple:,codesign: \
-    -s -k "" ~/Library/Keychains/login.keychain-db >/dev/null 2>&1 || true
+if ! security set-key-partition-list -S apple-tool:,apple:,codesign: \
+    -s -k "" ~/Library/Keychains/login.keychain-db >/dev/null; then
+    echo "⚠ Could not set key partition list automatically (your login keychain password may be required)." >&2
+fi
 
 echo "✓ Created \"$IDENTITY\". Now run ./scripts/bundle.sh — permissions will persist across rebuilds."
 echo "  (You may be asked to grant Screen Recording one more time for the new identity.)"

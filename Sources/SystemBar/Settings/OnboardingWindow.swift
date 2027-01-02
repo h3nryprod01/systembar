@@ -105,8 +105,12 @@ struct OnboardingView: View {
             }
 
             HStack(spacing: 10) {
-                miniPermPill(title: "Accessibility", granted: hasAccessibility)
-                miniPermPill(title: "Screen Recording", granted: hasScreenRecording)
+                miniPermPill(title: "Accessibility", granted: hasAccessibility) {
+                    MenuBarActivator.requestAccessibility()
+                }
+                miniPermPill(title: "Screen Recording", granted: hasScreenRecording) {
+                    ScreenRecordingPermission.request()
+                }
                 Spacer()
             }
 
@@ -127,9 +131,16 @@ struct OnboardingView: View {
         .padding(22)
         .frame(width: 520)
         .onAppear {
-            hasAccessibility = MenuBarActivator.hasAccessibility
-            hasScreenRecording = ScreenRecordingPermission.isGranted
+            refreshPermissions()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissions()
+        }
+    }
+
+    private func refreshPermissions() {
+        hasAccessibility = MenuBarActivator.hasAccessibility
+        hasScreenRecording = ScreenRecordingPermission.isGranted
     }
 
     private func stepCard(_ n: String, _ symbol: String, _ title: String, _ body: String) -> some View {
@@ -163,20 +174,29 @@ struct OnboardingView: View {
         )
     }
 
-    private func miniPermPill(title: String, granted: Bool) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: granted ? "checkmark.circle.fill" : "circle")
+    @ViewBuilder
+    private func miniPermPill(title: String, granted: Bool, action: @escaping () -> Void) -> some View {
+        let content = HStack(spacing: 5) {
+            Image(systemName: granted ? "checkmark.circle.fill" : "plus.circle")
                 .font(.system(size: 11))
-                .foregroundStyle(granted ? .green : .secondary)
-            Text(title)
+                .foregroundStyle(granted ? .green : .accentColor)
+            Text(granted ? title : "\(title) · Grant…")
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(granted ? .primary : .secondary)
+                .foregroundStyle(granted ? Color.primary : Color.accentColor)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .background(
             Capsule()
-                .fill((granted ? Color.green : Color.secondary).opacity(0.12))
+                .fill((granted ? Color.green : Color.accentColor).opacity(0.12))
         )
+
+        if granted {
+            content
+        } else {
+            Button(action: action) { content }
+                .buttonStyle(.plain)
+                .help("Open System Settings to grant \(title)")
+        }
     }
 }

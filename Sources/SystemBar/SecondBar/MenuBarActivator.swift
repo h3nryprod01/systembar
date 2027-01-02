@@ -70,12 +70,22 @@ enum MenuBarActivator {
     private static func postClick(at cocoaFrame: CGRect, id: CGWindowID) {
         let screenHeight = NSScreen.screens.first?.frame.height ?? 0
         let point = CGPoint(x: cocoaFrame.midX, y: screenHeight - cocoaFrame.midY)
+        let savedLocation = CGEvent(source: nil)?.location
         SystemBarLogger.log("Click-through wid=\(id) at CG (\(Int(point.x)), \(Int(point.y)))")
 
         warp(to: point)
         post(.leftMouseDown, at: point)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             post(.leftMouseUp, at: point)
+            // Restore pointer after the click settles unless the user moved it.
+            if let savedLocation {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    if let now = CGEvent(source: nil)?.location,
+                       hypot(now.x - point.x, now.y - point.y) <= 4 {
+                        warp(to: savedLocation)
+                    }
+                }
+            }
         }
     }
 

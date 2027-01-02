@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Test & Policy Gate (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Run unit tests
+        run: swift test --parallel
+
+      - name: Build release with warnings-as-errors
+        run: swift build -c release -Xswiftc -warnings-as-errors
+
+      - name: Bundle & ad-hoc verify
+        run: |
+          SYSTEMBAR_IDENTITY="" ./scripts/bundle.sh release
+          codesign --verify --strict build/SystemBar.app
+          test -f build/SystemBar.app/Contents/Resources/LICENSE
+
+      - name: Policy & Metadata Gate
+        run: |
+          python3 - <<'PY'
+          import pathlib, plistlib, re, sys
+
+          root = pathlib.Path(".")
+          plist = plistlib.loads((root / "scripts/Info.plist").read_bytes())
+
+          required = [
+              "CFBundleIdentifier",
+              "CFBundleShortVersionString",
+              "CFBundleVersion",
+              "CFBundleDevelopmentRegion",
+              "CFBundleLocalizations",
+              "NSHumanReadableCopyright",
+              "LSMinimumSystemVersion",
+          ]
+          missing = [k for k in required if not plist.get(k)]
+          if missing:
+              sys.exit(f"Missing required Info.plist keys: {missing}")
+
+          disallowed = [
+              "NSCameraUsageDescription",
+              "NSMicrophoneUsageDescription",
+              "NSPhotoLibraryUsageDescription",
+              "NSLocationWhenInUseUsageDescription",
+              "NSContactsUsageDescription",
+          ]
+          found_disallowed = [k for k in disallowed if k in plist]
+          if found_disallowed:
+              sys.exit(f"Unexpected OS privacy keys in Info.plist: {found_disallowed}")
+
+          version = plist["CFBundleShortVersionString"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              sys.exit(f"Invalid CFBundleShortVersionString: {version}")
+
+          if not (root / "LICENSE").is_file():
+              sys.exit("Missing root LICENSE file")
+
+          cask = (root / "Casks/systembar.rb").read_text(encoding="utf-8")
+          if 'livecheck do' not in cask:
+              sys.exit("Casks/systembar.rb is missing livecheck stanza")
+
+          apple_double = [str(p) for p in root.rglob("._*") if ".git" not in p.parts and ".build" not in p.parts]
+          if apple_double:
+              sys.exit(f"Tracked/present AppleDouble files: {apple_double}")
+
+          print(f"Policy gate passed for SystemBar v{version}")
+          PY

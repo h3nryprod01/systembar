@@ -14,10 +14,18 @@
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+    </array>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.3</string>
+    <string>2.1.0</string>
     <key>CFBundleVersion</key>
-    <string>203</string>
+    <string>210</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026–2027 Nguyen Phu Cuong (Pocket Delta). Licensed under GNU GPLv3.</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>

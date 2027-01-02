@@ -222,14 +222,14 @@ enum MenuBarScanner {
 
     /// Scan menu-bar status items for `screen` (or all screens if `nil`).
     ///
-    /// Pass `resolveAXOwners: false` for lightweight pre-reveal snapshots or
-    /// initial instant-open renders so Accessibility IPC never stalls opening
-    /// Second Bar.
+    /// Runs synchronously with zero Accessibility IPC: any already-cached AX
+    /// owners are attached immediately, and callers that want fresh AX identity
+    /// on macOS 26 single-display should await `enrichWithAXOwners(_:)`.
     @MainActor
     static func scan(
         on screen: NSScreen? = nil,
         includeSystemItems: Bool = true,
-        resolveAXOwners: Bool = true,
+        useCachedAXOwners: Bool = true,
         controls: ControlItemWindows
     ) -> [MenuBarItem] {
         let screens = NSScreen.screens
@@ -347,42 +347,13 @@ enum MenuBarScanner {
             }
         }
 
-        // macOS 26 single-display fallback: when Control Center only exposes
-        // generic "Item-0" titles (no bundle IDs on any display), resolve the
-        // real owning application via Accessibility (`AXExtrasMenuBar`).
-        if resolveAXOwners {
-            let unresolvedAXTargets: [(id: CGWindowID, frame: CGRect)] = items.compactMap { item in
-                guard item.bundleIdentifier == nil else { return nil }
-                return (item.id, item.frame)
-            }
-            if !unresolvedAXTargets.isEmpty {
-                let axOwners = MenuBarAXResolver.resolveOwners(for: unresolvedAXTargets)
-                for i in items.indices where items[i].bundleIdentifier == nil {
-                    guard let owner = axOwners[items[i].id] else { continue }
-                    let resolved = MenuBarIdentity.resolve(
-                        owner: owner.localizedName,
-                        name: items[i].windowName,
-                        width: items[i].frame.width,
-                        isRightmost: rightmostIDs.contains(items[i].id),
-                        namesAvailable: namesAvailable,
-                        hostsThirdParty: controlCenterHostsThirdParty,
-                        process: AppInfo(bundleID: owner.bundleIdentifier, name: owner.localizedName),
-                        appName: installedAppName
-                    )
-                    items[i] = MenuBarItem(
-                        id: items[i].id,
-                        pid: owner.pid,
-                        ownerName: owner.localizedName,
-                        windowName: items[i].windowName,
-                        bundleIdentifier: resolved.bundleID ?? owner.bundleIdentifier,
-                        displayName: resolved.displayName,
-                        frame: items[i].frame,
-                        currentPlacement: items[i].currentPlacement,
-                        currentIsOnscreen: items[i].currentIsOnscreen,
-                        isSystemItem: resolved.isSystem,
-                        badgePlacement: items[i].badgePlacement
-                    )
-                }
+        // Fast, zero-IPC attachment of already-cached AX owners so instant-open
+        // renders immediately show real names for previously seen items.
+        if useCachedAXOwners {
+            let unresolvedIDs = items.compactMap { $0.bundleIdentifier == nil ? $0.id : nil }
+            if !unresolvedIDs.isEmpty {
+                let cached = MenuBarAXResolver.cachedOwners(for: unresolvedIDs)
+                applyAXOwners(cached, to: &items, rightmostIDs: rightmostIDs, namesAvailable: namesAvailable)
             }
         }
 
@@ -391,6 +362,71 @@ enum MenuBarScanner {
         }
 
         return items.sorted { $0.frame.minX < $1.frame.minX }
+    }
+
+    /// Asynchronously resolves remaining unresolved items via `MenuBarAXResolver`
+    /// **off the main thread** (macOS 26 single-display `Item-0` fallback).
+    @MainActor
+    static func enrichWithAXOwners(
+        _ items: [MenuBarItem],
+        includeSystemItems: Bool = true
+    ) async -> [MenuBarItem] {
+        let unresolvedTargets: [(id: CGWindowID, frame: CGRect)] = items.compactMap { item in
+            guard item.bundleIdentifier == nil else { return nil }
+            return (item.id, item.frame)
+        }
+        guard !unresolvedTargets.isEmpty else { return items }
+
+        let axOwners = await MenuBarAXResolver.resolveOwnersAsync(for: unresolvedTargets)
+        guard !axOwners.isEmpty else { return items }
+
+        var enriched = items
+        applyAXOwners(
+            axOwners,
+            to: &enriched,
+            rightmostIDs: [],
+            namesAvailable: ScreenRecordingPermission.isGranted
+        )
+        if !includeSystemItems {
+            enriched.removeAll { $0.isSystemItem }
+        }
+        return enriched.sorted { $0.frame.minX < $1.frame.minX }
+    }
+
+    @MainActor
+    private static func applyAXOwners(
+        _ axOwners: [CGWindowID: AXStatusItemOwner],
+        to items: inout [MenuBarItem],
+        rightmostIDs: Set<CGWindowID>,
+        namesAvailable: Bool
+    ) {
+        guard !axOwners.isEmpty else { return }
+        for i in items.indices where items[i].bundleIdentifier == nil {
+            guard let owner = axOwners[items[i].id] else { continue }
+            let resolved = MenuBarIdentity.resolve(
+                owner: owner.localizedName,
+                name: items[i].windowName,
+                width: items[i].frame.width,
+                isRightmost: rightmostIDs.contains(items[i].id),
+                namesAvailable: namesAvailable,
+                hostsThirdParty: controlCenterHostsThirdParty,
+                process: AppInfo(bundleID: owner.bundleIdentifier, name: owner.localizedName),
+                appName: installedAppName
+            )
+            items[i] = MenuBarItem(
+                id: items[i].id,
+                pid: owner.pid,
+                ownerName: owner.localizedName,
+                windowName: items[i].windowName,
+                bundleIdentifier: resolved.bundleID ?? owner.bundleIdentifier,
+                displayName: resolved.displayName,
+                frame: items[i].frame,
+                currentPlacement: items[i].currentPlacement,
+                currentIsOnscreen: items[i].currentIsOnscreen,
+                isSystemItem: resolved.isSystem,
+                badgePlacement: items[i].badgePlacement
+            )
+        }
     }
 
     /// Resolves a truly clickable on-screen target for `item`.

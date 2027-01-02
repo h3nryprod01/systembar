@@ -318,10 +318,10 @@ struct SecondBarView: View {
         .padding(.vertical, 9)
     }
 
-    /// macOS 26 withholds item names (not just pixels) without Screen Recording.
+    /// macOS 26 withholds live pixels and Control Center window names without Screen Recording.
     private var permissionNotice: String {
         if #available(macOS 26, *) {
-            return "Grant Screen Recording to show app names and live icon captures on macOS 26."
+            return "Grant Screen Recording for live icon captures and Apple system-item names on macOS 26."
         }
         return "Screen Recording is off — showing app icons instead of live menu bar captures."
     }
@@ -445,12 +445,12 @@ struct SecondBarView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                if active.isHiddenOrNotched, let ext = NSScreen.screens.dropFirst().first(where: { MenuBarScanner.notchGap(for: $0) == nil }) {
+                if active.currentPlacement == .notched, let ext = NSScreen.screens.dropFirst().first(where: { MenuBarScanner.notchGap(for: $0) == nil }) {
                     Text("· opens via \(ext.localizedName)")
                         .font(.system(size: 10))
                         .foregroundStyle(.white.opacity(0.55))
                         .lineLimit(1)
-                } else if active.badgePlacement == .notched && MenuBarActivator.hasAccessibility {
+                } else if active.currentPlacement == .notched && MenuBarActivator.hasAccessibility {
                     Text("· opens via Accessibility")
                         .font(.system(size: 10))
                         .foregroundStyle(.white.opacity(0.55))
@@ -605,6 +605,7 @@ private struct SecondBarItemTile: View {
         .buttonStyle(.plain)
         .help("\(item.displayName) (\(item.badgePlacement.label))")
         .accessibilityLabel("\(item.displayName), \(item.badgePlacement.label)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover(perform: onHover)
     }
 }

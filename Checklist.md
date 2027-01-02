@@ -1,4 +1,4 @@
-# SystemBar v2.0.3 Checklist
+# SystemBar v2.1.0 Checklist
 
 ## Phase 1 — Source Audit & Real Bug Discovery (v0.2.0)
 - [x] Read all 17 Swift source files, `Package.swift`, `scripts/bundle.sh`, `scripts/Info.plist`, `Casks/systembar.rb`
@@ -62,7 +62,21 @@
 - [x] Claude Opus review (`APPROVE` — 0 Critical, 0 Major)
 - [x] Apple Notarization + stapling + clean `SystemBar.zip` (`scripts/package-zip.sh`, 0 `._*`, verified post-unzip `codesign` / `stapler` / `spctl`), updated `Casks/systembar.rb` `sha256`, and published `v2.0.3` on GitHub Releases, `h3nryprod01/homebrew-systembar`, and `pocketdelta.fun`
 
+## Phase 7 — v2.1.0 Architecture, Safety & Release Hardening
+- [x] Fix UB in `MenuBarItemCapture.hasVisiblePixels` (CoreGraphics-owned `CGContext(data: nil, ...)` instead of escaping `&pixels`) + add `Task.isCancelled` checks
+- [x] Move `MenuBarAXResolver` sweep off `@MainActor` (`Task.detached` + `OSAllocatedUnfairLock`), enforce deadline per app and per child, add `transientBackoffTTL` (20s) separate from `negativeTTL` (60s), and add `CFGetTypeID` guards
+- [x] Add `MenuBarAXResolver.hasExternalMenuOrPopoverOpen` (layer 100+ menus & layer 24–99 anchored popovers excluding Dock/Window Server/Wallpaper) + pointer-in-menu-bar hover check for smart auto-collapse
+- [x] Extract pure, clock-injectable `ControlStateMachine` and wire into `ControlItemManager` (user-initiated collapse never fails silently or burns auto-rescue budget; manual reset upgrades pending auto-rescue; `MainActor.assumeIsolated` for Reveal Divider alert; honest external-display hint copy)
+- [x] Move `SystemBarLogger` file I/O off `@MainActor` onto serial `.utility` queue + `flush()` on termination + `"dev"` fallback version
+- [x] Restore mouse cursor after synthetic click-through in `MenuBarActivator` (unless user moved pointer > 4pt)
+- [x] Cancel in-flight Second Bar async work on hide/refresh + observe `didChangeScreenParametersNotification` while panel is open
+- [x] Unify permissions/privacy copy across `SettingsView`, `SecondBarView`, `OnboardingWindow` (live refresh + Grant… pills), `README.md`, `Features.md`, `Architecture.md`, `docs/index.html`; add VoiceOver `.isSelected` trait & fix footer `"opens via"` to `.notched` only
+- [x] Legal & packaging hygiene: `NSHumanReadableCopyright` + `CFBundleDevelopmentRegion` + `CFBundleLocalizations` in `Info.plist`, embed `LICENSE` in `Contents/Resources/`, remove deprecated `--deep` in `bundle.sh`, surface errors in `make-signing-identity.sh`, add `livecheck` in `Casks/systembar.rb`, add `SECURITY.md`
+- [x] Add `.github/workflows/ci.yml`, `scripts/release.sh`, and `ControlStateMachineTests.swift`
+- [x] Verify `swift test` (64/64 passing), `swift build -c release -Xswiftc -warnings-as-errors` (0 warnings), `pre-ship-gate` (0 errors), and live macOS 26 smoke check (`SystemBar v2.1.0`, `safe(315pt)`, TCC preserved)
+- [x] Claude Opus Round 2 review (`APPROVE` — 0 Critical, 0 Major; verified Minor #1 `isSystem == false` for macOS 26 `Item-0`, fixed Minors #2–#3)
+- [x] Notarize, staple, package `v2.1.0` (`3a5e5aaa-bbe0-4c9f-8457-5a4239dcea38`, `SHA-256: 5d841061...49a`), publish GitHub Release + Homebrew Tap + `pocketdelta.fun` + Quick Links Hub
+
 ## Release Backlog
-- [x] Update `Casks/systembar.rb` `sha256` for the notarized v2.0.2 zip
-- [x] Final Claude Opus review for v2.0.2 (`APPROVE` — 0 Critical, 0 Major)
-- [x] v2.0.3 items moved to Phase 6 above (clean zip without `._*`, `"System Item"` score filter, AX & chevron guard unit tests)
+- [x] Update `Casks/systembar.rb` `sha256` for notarized releases
+- [x] Remove non-owned competitor keyword topics from GitHub repository metadata

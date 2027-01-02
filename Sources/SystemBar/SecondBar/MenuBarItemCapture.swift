@@ -31,7 +31,7 @@ enum MenuBarItemCapture {
                 false, onScreenWindowsOnly: false
             )
         } catch {
-            await SystemBarLogger.log("SCShareableContent failed: \(error.localizedDescription)", level: "WARN")
+            SystemBarLogger.log("SCShareableContent failed: \(error.localizedDescription)", level: "WARN")
             return CaptureResult(images: [:], stripBackedIDs: [])
         }
 
@@ -73,6 +73,7 @@ enum MenuBarItemCapture {
         var stripBackedIDs: Set<CGWindowID> = []
 
         for item in items where isCapturable(item) {
+            if Task.isCancelled { break }
             guard let scWindow = windowsByID[item.id] else { continue }
             let scale = screenInfo.first(where: { $0.frame.intersects(item.frame) })?.scale ?? defaultScale
             let filter = SCContentFilter(desktopIndependentWindow: scWindow)
@@ -98,6 +99,9 @@ enum MenuBarItemCapture {
         }
 
         let singleCount = resultImages.count
+        if Task.isCancelled {
+            return CaptureResult(images: resultImages, stripBackedIDs: stripBackedIDs)
+        }
 
         // Tier 2: 1-shot menu bar strip crop for on-screen items whose
         // individual window capture failed or returned empty transparent pixels.
@@ -147,37 +151,45 @@ enum MenuBarItemCapture {
         }
 
         let fallbackCount = max(0, items.count - resultImages.count)
-        await SystemBarLogger.log("Captured \(resultImages.count)/\(items.count) menu bar icons (window=\(singleCount), stripCrop=\(stripCount), appFallback=\(fallbackCount))")
+        SystemBarLogger.log("Captured \(resultImages.count)/\(items.count) menu bar icons (window=\(singleCount), stripCrop=\(stripCount), appFallback=\(fallbackCount))")
         return CaptureResult(images: resultImages, stripBackedIDs: stripBackedIDs)
     }
 
     /// Returns true if the image contains meaningful non-transparent pixels.
+    ///
+    /// Allocates the bitmap inside CoreGraphics (`data: nil`) and reads `ctx.data`
+    /// so no Swift array pointer ever escapes its inout lifetime.
     private static func hasVisiblePixels(_ cgImage: CGImage) -> Bool {
         let sampleW = min(cgImage.width, 40)
         let sampleH = min(cgImage.height, 24)
         guard sampleW > 0, sampleH > 0 else { return false }
 
-        var pixels = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+        let bytesPerRow = sampleW * 4
         guard let ctx = CGContext(
-            data: &pixels,
+            data: nil,
             width: sampleW,
             height: sampleH,
             bitsPerComponent: 8,
-            bytesPerRow: sampleW * 4,
+            bytesPerRow: bytesPerRow,
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
+        ), let base = ctx.data else {
             return true
         }
+        ctx.clear(CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
 
-        var nonZero = 0
-        for i in stride(from: 3, to: pixels.count, by: 4) {
-            if pixels[i] > 12 {
-                nonZero += 1
-                if nonZero >= 4 { return true }
+        let byteCount = sampleH * bytesPerRow
+        return withExtendedLifetime(ctx) {
+            let pixels = base.bindMemory(to: UInt8.self, capacity: byteCount)
+            var nonZero = 0
+            for i in stride(from: 3, to: byteCount, by: 4) {
+                if pixels[i] > 12 {
+                    nonZero += 1
+                    if nonZero >= 4 { return true }
+                }
             }
+            return false
         }
-        return false
     }
 }

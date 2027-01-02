@@ -13,13 +13,6 @@ final class ControlItemManager {
     }
 
     private static let expandedLength: CGFloat = 20
-    private static let maxRescuesPerScreenConfiguration = 2
-
-    /// Why auto-rehide (and notch sampling) is currently on hold. Independent
-    /// reasons can overlap without one clearing another's pause.
-    private enum PauseReason: Hashable {
-        case secondBar, revealDivider, modalAlert, resetting
-    }
 
     private var chevron: NSStatusItem?
     private var divider: NSStatusItem?
@@ -49,33 +42,33 @@ final class ControlItemManager {
 
     private lazy var hotkey = GlobalHotkey { [weak self] in self?.primaryAction() }
     private var rehideTimer: Timer?
-    private var pauseReasons: Set<PauseReason> = []
-    /// Collapse state to restore when Second Bar closes; `nil` while it is closed.
-    private var wasCollapsedBeforeSecondBar: Bool?
     private var prefsObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
 
-    private var lastAutoRescueDate: Date?
-    private var rescueCount = 0
-    private var isRescuePending = false
-    private var pendingResetOpenSecondBar = false
+    private var state: ControlStateMachine
     private var isMenuOpen = false
-    private var screenConfiguration = ControlItemManager.currentScreenConfiguration()
 
     private(set) var notchDiagnostics: NotchClearance = .unknown
     var hotkeyStatus: HotkeyStatus { hotkey.status }
 
     /// Runtime collapse state (separate from the `startCollapsed` launch preference).
-    private var isCollapsed: Bool
+    private var isCollapsed: Bool {
+        get { state.isCollapsed }
+        set { state.isCollapsed = newValue }
+    }
 
     init() {
         // On fresh launch, prioritize the rightmost safe slot on the main
         // display so single-display MacBook users always see SystemBar first.
         Preferences.shared.ensureInitialChevronPlacement()
 
-        isCollapsed = Preferences.shared.isFirstLaunch
+        let startCollapsed = Preferences.shared.isFirstLaunch
             ? false
             : Preferences.shared.startCollapsed
+        state = ControlStateMachine(
+            isCollapsed: startCollapsed,
+            screenConfiguration: ControlItemManager.currentScreenConfiguration()
+        )
 
         let initialChevron = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         initialChevron.autosaveName = "SystemBar.chevron"
@@ -97,10 +90,15 @@ final class ControlItemManager {
         if isCollapsed {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self, self.isCollapsed else { return }
-                self.applyCollapsed()
+                self.applyCollapsed(userInitiated: false)
                 self.scheduleNotchDiagnosticsRefresh(delay: 0.45)
             }
         } else {
+            state.recordRevealBaseline(
+                overlayWindowIDs: MenuBarAXResolver.externalMenuOrPopoverWindowIDs(
+                    barThickness: MenuBarScanner.barThickness
+                )
+            )
             scheduleNotchDiagnosticsRefresh(delay: 1.4)
         }
 
@@ -174,7 +172,7 @@ final class ControlItemManager {
     /// meaningless (auto-hidden menu bar, full-screen app), so the last reliable
     /// reading is kept.
     private func measureNotchClearance() -> NotchClearance? {
-        guard !secondBar.isVisible, pauseReasons.isEmpty else { return nil }
+        guard !secondBar.isVisible, state.pauseReasons.isEmpty else { return nil }
         guard let primary = NSScreen.screens.first else { return nil }
         guard MenuBarScanner.notchGap(for: primary) != nil else { return .noNotch }
         guard !isMenuBarHidden(on: primary) else { return nil }
@@ -188,22 +186,30 @@ final class ControlItemManager {
             || !MenuBarScanner.isMenuBarDrawn(on: screen)
     }
 
+    private func isPointerInsideMenuBar() -> Bool {
+        let mouse = NSEvent.mouseLocation
+        let barHeight = MenuBarScanner.barThickness
+        return NSScreen.screens.contains { screen in
+            let frame = screen.frame
+            return mouse.x >= frame.minX && mouse.x <= frame.maxX
+                && mouse.y <= frame.maxY + 2 && mouse.y >= frame.maxY - barHeight - 8
+        }
+    }
+
     // MARK: - Auto-rescue
 
     private var canAutoRescue: Bool {
-        Preferences.shared.autoRescueFromNotch
-            && rescueCount < Self.maxRescuesPerScreenConfiguration
-            && lastAutoRescueDate.map { Date().timeIntervalSince($0) >= 60 } ?? true
+        state.canAutoRescue(autoRescueEnabled: Preferences.shared.autoRescueFromNotch, now: Date())
     }
 
     /// Moves the chevron onto the rightmost safe slot of the main display once
     /// the current click, menu tracking, or mouse drag has finished: recreating
     /// a status item inside its own action or while its menu is open is unsafe.
     private func scheduleAutoRescue() {
-        guard canAutoRescue, !isRescuePending, !pauseReasons.contains(.resetting) else { return }
+        guard canAutoRescue, !state.isRescuePending, !state.pauseReasons.contains(.resetting) else { return }
         scheduleSafeChevronReset(
             delay: 0.3,
-            consumeBudget: true,
+            manual: false,
             requireClippedOrLeftOfDivider: true,
             openSecondBarAfter: false
         )
@@ -211,34 +217,35 @@ final class ControlItemManager {
 
     private func scheduleSafeChevronReset(
         delay: TimeInterval,
-        consumeBudget: Bool,
+        manual: Bool,
         requireClippedOrLeftOfDivider: Bool,
         openSecondBarAfter: Bool
     ) {
-        if openSecondBarAfter { pendingResetOpenSecondBar = true }
-        if pauseReasons.contains(.resetting) { return }
-        guard !isRescuePending else { return }
-        isRescuePending = true
+        let action = state.requestReset(
+            delay: delay,
+            manual: manual,
+            openSecondBarAfter: openSecondBarAfter
+        )
+        guard case .scheduleTimer(let scheduledDelay) = action else { return }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + scheduledDelay) { [weak self] in
             guard let self else { return }
-            self.isRescuePending = false
+            self.state.isRescuePending = false
+            let isManualReset = self.state.pendingResetIsManual
             // Main-queue blocks also run while a menu or drag is being tracked.
             guard !self.isMenuOpen, NSEvent.pressedMouseButtons == 0 else {
                 self.scheduleSafeChevronReset(
                     delay: 0.35,
-                    consumeBudget: consumeBudget,
+                    manual: isManualReset,
                     requireClippedOrLeftOfDivider: requireClippedOrLeftOfDivider,
                     openSecondBarAfter: false
                 )
                 return
             }
-            if consumeBudget {
+            if !isManualReset {
                 let abortRescue: () -> Void = {
-                    if self.isCollapsed { self.applyCollapsed() }
-                    let reopen = self.pendingResetOpenSecondBar
-                    self.pendingResetOpenSecondBar = false
-                    if reopen {
+                    if self.isCollapsed { self.applyCollapsed(userInitiated: false) }
+                    if self.state.consumePendingOpenSecondBar() {
                         if self.secondBar.isVisible {
                             self.secondBar.bringToFront()
                         } else {
@@ -261,9 +268,8 @@ final class ControlItemManager {
                         return
                     }
                 }
-                self.rescueCount += 1
-                self.lastAutoRescueDate = Date()
-                SystemBarLogger.log("Auto-rescuing chevron from notch (attempt \(self.rescueCount)/\(Self.maxRescuesPerScreenConfiguration))")
+                self.state.recordAutoRescueAttempt(now: Date())
+                SystemBarLogger.log("Auto-rescuing chevron from notch (attempt \(self.state.rescueCount)/\(ControlStateMachine.maxRescuesPerScreenConfiguration))")
             }
             self.resetControlPositions()
         }
@@ -272,11 +278,7 @@ final class ControlItemManager {
     /// `didChangeScreenParameters` also fires for Dock and menu-bar changes, so
     /// only a real display change earns new rescue attempts.
     private func resetRescueBudgetIfScreensChanged() {
-        let current = Self.currentScreenConfiguration()
-        guard current != screenConfiguration else { return }
-        screenConfiguration = current
-        rescueCount = 0
-        lastAutoRescueDate = nil
+        state.resetRescueBudgetIfScreensChanged(Self.currentScreenConfiguration())
     }
 
     private static func currentScreenConfiguration() -> [CGRect] {
@@ -288,7 +290,7 @@ final class ControlItemManager {
     @objc private func requestChevronReset() {
         scheduleSafeChevronReset(
             delay: 0.05,
-            consumeBudget: false,
+            manual: true,
             requireClippedOrLeftOfDivider: false,
             openSecondBarAfter: false
         )
@@ -299,8 +301,8 @@ final class ControlItemManager {
     /// chevron or summon Second Bar without closing an already-open panel or
     /// snapshotting mid-reset.
     func handleReopen() {
-        if pauseReasons.contains(.resetting) || isRescuePending {
-            pendingResetOpenSecondBar = true
+        if state.pauseReasons.contains(.resetting) || state.isRescuePending {
+            state.pendingResetOpenSecondBar = true
             return
         }
         let needsRescue: Bool = {
@@ -311,7 +313,7 @@ final class ControlItemManager {
         if needsRescue {
             scheduleSafeChevronReset(
                 delay: 0.05,
-                consumeBudget: false,
+                manual: true,
                 requireClippedOrLeftOfDivider: false,
                 openSecondBarAfter: true
             )
@@ -344,11 +346,11 @@ final class ControlItemManager {
             showExternalDisplayHint()
             return
         }
-        setCollapsed(!isCollapsed, scheduleTimer: true)
+        setCollapsed(!isCollapsed, scheduleTimer: true, userInitiated: true)
     }
 
-    func collapse() {
-        setCollapsed(true, scheduleTimer: false)
+    func collapse(userInitiated: Bool = false) {
+        setCollapsed(true, scheduleTimer: false, userInitiated: userInitiated)
     }
 
     func prepareForTermination() {
@@ -359,18 +361,29 @@ final class ControlItemManager {
         divider?.length = Self.expandedLength
         isCollapsed = false
         updateChevronIcon()
+        SystemBarLogger.flush()
     }
 
-    private func setCollapsed(_ collapsed: Bool, scheduleTimer: Bool) {
+    private func setCollapsed(_ collapsed: Bool, scheduleTimer: Bool, userInitiated: Bool = false) {
+        let wasCollapsed = isCollapsed
         isCollapsed = collapsed
+        if !collapsed && (wasCollapsed || scheduleTimer) {
+            state.recordRevealBaseline(
+                overlayWindowIDs: MenuBarAXResolver.externalMenuOrPopoverWindowIDs(
+                    barThickness: MenuBarScanner.barThickness
+                )
+            )
+        } else if collapsed {
+            state.resetAutoRehideDeferralState()
+        }
         // While resetting the chevron, only record the desired state; the reset
-        // completion block applies it safely through `applyCollapsed()`'s guard.
-        if pauseReasons.contains(.resetting) {
+        // completion block applies it safely through `applyCollapsed(...)`.
+        if state.pauseReasons.contains(.resetting) {
             updateChevronIcon()
             return
         }
         if collapsed {
-            applyCollapsed()
+            applyCollapsed(userInitiated: userInitiated)
         } else {
             divider?.length = Self.expandedLength
             updateChevronIcon()
@@ -396,28 +409,28 @@ final class ControlItemManager {
     }
 
     private func showExternalDisplayHint() {
-        pauseReasons.insert(.modalAlert)
+        state.pauseReasons.insert(.modalAlert)
         invalidateAutoRehide()
         defer {
-            pauseReasons.remove(.modalAlert)
+            state.pauseReasons.remove(.modalAlert)
             scheduleAutoRehide()
         }
 
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Collapsing works on your main display"
+        alert.messageText = "Rearranging icons works on your primary display"
         alert.informativeText = """
-        macOS only allows ⌘-dragging menu bar icons on your primary display, \
-        so hiding icons in place is disabled on this secondary screen.
-
-        Use Second Bar (\(GlobalHotkey.displayName)) to see and click every icon \
-        on any screen without rearranging.
+        macOS only allows ⌘-dragging menu bar icons on your primary display. \
+        You can still collapse from here (check the box below to skip this tip), \
+        or open Second Bar (\(GlobalHotkey.displayName)) to see and click every icon \
+        on any screen.
         """
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = "Don't show this tip again"
         alert.addButton(withTitle: "Open Second Bar")
-        alert.addButton(withTitle: "Open Display Settings")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Collapse Anyway")
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        cancelButton.keyEquivalent = "\u{1b}"
 
         let response = alert.runModal()
         if alert.suppressionButton?.state == .on {
@@ -428,9 +441,7 @@ final class ControlItemManager {
         case .alertFirstButtonReturn:
             openSecondBar()
         case .alertSecondButtonReturn:
-            if let url = URL(string: "x-apple.systempreferences:com.apple.Displays-Settings.extension") {
-                NSWorkspace.shared.open(url)
-            }
+            setCollapsed(true, scheduleTimer: true, userInitiated: true)
         default:
             break
         }
@@ -444,22 +455,39 @@ final class ControlItemManager {
     private func scheduleAutoRehide(overrideDelay: TimeInterval? = nil) {
         invalidateAutoRehide()
         let seconds = Preferences.shared.autoRehideSeconds
-        guard seconds > 0, !isCollapsed, pauseReasons.isEmpty, !secondBar.isVisible else { return }
+        guard seconds > 0, !isCollapsed, state.pauseReasons.isEmpty, !secondBar.isVisible else { return }
         let delay = overrideDelay ?? TimeInterval(seconds)
         let timer = Timer(
             timeInterval: delay,
             repeats: false
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.pauseReasons.isEmpty, !self.secondBar.isVisible, !self.isCollapsed else { return }
-                // Don't collapse (or trigger a chevron reset) while a menu or mouse drag is active.
-                guard !self.isMenuOpen, NSEvent.pressedMouseButtons == 0 else {
-                    self.scheduleAutoRehide(overrideDelay: 1.0)
+                guard let self else { return }
+                let action = self.state.evaluateAutoRehideTick(
+                    autoRehideSeconds: Preferences.shared.autoRehideSeconds,
+                    isSecondBarVisible: self.secondBar.isVisible,
+                    isMenuOpen: self.isMenuOpen,
+                    hasMousePressed: NSEvent.pressedMouseButtons != 0,
+                    currentOverlayWindowIDs: MenuBarAXResolver.externalMenuOrPopoverWindowIDs(
+                        barThickness: MenuBarScanner.barThickness
+                    ),
+                    isPointerInMenuBar: self.isPointerInsideMenuBar()
+                )
+                switch action {
+                case .ignore:
                     return
+                case .deferTick(let retryDelay, let logFirstDeferral):
+                    if logFirstDeferral {
+                        SystemBarLogger.log("Deferring auto-collapse while menu, popover, or menu-bar hover is active")
+                    }
+                    self.scheduleAutoRehide(overrideDelay: retryDelay)
+                case .restartIdleTimer:
+                    self.scheduleAutoRehide()
+                case .collapseNow:
+                    SystemBarLogger.log("Auto-collapsing menu bar after \(seconds)s")
+                    self.collapse(userInitiated: false)
+                    self.scheduleNotchDiagnosticsRefresh(delay: 0.45)
                 }
-                SystemBarLogger.log("Auto-collapsing menu bar after \(seconds)s")
-                self.collapse()
-                self.scheduleNotchDiagnosticsRefresh(delay: 0.45)
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -479,8 +507,7 @@ final class ControlItemManager {
     /// Reveal the real bar and pause auto-rehide while Second Bar is open so
     /// status items stay on screen with stable windowIDs and frames.
     func revealAndStay() {
-        pauseReasons.insert(.secondBar)
-        wasCollapsedBeforeSecondBar = isCollapsed
+        state.beginSecondBarReveal()
         invalidateAutoRehide()
         setCollapsed(false, scheduleTimer: false)
     }
@@ -489,15 +516,9 @@ final class ControlItemManager {
     /// activated an item: then it stays revealed (its popover would close
     /// otherwise) until auto-rehide kicks in.
     private func handleSecondBarDismissed(keepRevealed: Bool) {
-        pauseReasons.remove(.secondBar)
-        // Allow restoring a collapsed bar even if a chevron reset is currently
-        // in progress (`collapse()` records `isCollapsed = true` and defers
-        // expanding the divider until the reset completes).
-        let canRestore = pauseReasons.isSubset(of: [.resetting])
-        let shouldRestore = wasCollapsedBeforeSecondBar == true && !keepRevealed && canRestore
-        wasCollapsedBeforeSecondBar = nil
+        let shouldRestore = state.finishSecondBar(keepRevealed: keepRevealed)
         if shouldRestore {
-            collapse()
+            collapse(userInitiated: false)
         } else {
             scheduleAutoRehide()
         }
@@ -521,9 +542,8 @@ final class ControlItemManager {
     /// Never call this synchronously from a menu or button action; always go
     /// through `scheduleSafeChevronReset(...)`.
     private func resetControlPositions() {
-        guard !pauseReasons.contains(.resetting) else { return }
+        guard state.beginReset() else { return }
         SystemBarLogger.log("Moving chevron to rightmost notch-safe slot (preserving divider)")
-        pauseReasons.insert(.resetting)
         invalidateAutoRehide()
 
         // 1) Expand divider first so the recreated chevron never spawns left of
@@ -558,21 +578,19 @@ final class ControlItemManager {
             // or re-collapsing.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
                 guard let self else { return }
-                self.pauseReasons.remove(.resetting)
+                let completion = self.state.completeReset()
                 if let frame = self.controlWindows.chevron?.frame {
                     SystemBarLogger.log("Chevron repositioned to x=\(Int(frame.minX.rounded()))")
                 }
                 // Honor whatever collapse state is requested now (including a
-                // toggle pressed mid-reset) through `applyCollapsed()`'s guard.
-                if self.isCollapsed {
-                    self.applyCollapsed()
+                // toggle pressed mid-reset) through `applyCollapsed(...)`.
+                if completion.shouldApplyCollapse {
+                    self.applyCollapsed(userInitiated: false)
                 }
                 self.scheduleAutoRehide()
                 self.scheduleNotchDiagnosticsRefresh(delay: 0.45)
 
-                let shouldOpenSecondBar = self.pendingResetOpenSecondBar
-                self.pendingResetOpenSecondBar = false
-                if shouldOpenSecondBar {
+                if completion.shouldOpenSecondBar {
                     if self.secondBar.isVisible {
                         self.secondBar.bringToFront()
                     } else {
@@ -613,22 +631,33 @@ final class ControlItemManager {
         button.toolTip = "SystemBar divider — ⌘-drag icons to the LEFT to hide them"
     }
 
-    private func applyCollapsed() {
-        let decision = CollapseGuardDecision.evaluate(
-            isResetting: pauseReasons.contains(.resetting),
+    private func applyCollapsed(userInitiated: Bool) {
+        let action = state.requestCollapse(
+            userInitiated: userInitiated,
             chevronExists: chevron != nil && divider != nil,
             chevronLeftOfDivider: MenuBarScanner.isChevronLeftOfDivider(controls: controlWindows),
-            canAutoRescue: canAutoRescue
+            autoRescueEnabled: Preferences.shared.autoRescueFromNotch,
+            now: Date()
         )
-        switch decision {
-        case .deferUntilResetCompletes:
+        switch action {
+        case .deferUntilReset:
             updateChevronIcon()
             return
-        case .rescueAndKeepRequestedCollapse:
-            // Preserve `isCollapsed = true` so the user's collapse completes
-            // once the chevron moves right of the divider. Always defer through
-            // `scheduleSafeChevronReset` so we never destroy the chevron inside
-            // its own click handler or while a menu/drag is active.
+        case .manualRescueAndKeepCollapse:
+            SystemBarLogger.log(
+                "Chevron is left of divider on user collapse; rescuing chevron right before collapsing",
+                level: "WARN"
+            )
+            divider?.length = Self.expandedLength
+            updateChevronIcon()
+            scheduleSafeChevronReset(
+                delay: 0.12,
+                manual: true,
+                requireClippedOrLeftOfDivider: false,
+                openSecondBarAfter: false
+            )
+            return
+        case .autoRescueAndKeepCollapse:
             SystemBarLogger.log(
                 "Skipping collapse: chevron is left of divider; scheduling safe auto-rescue",
                 level: "WARN"
@@ -637,7 +666,7 @@ final class ControlItemManager {
             updateChevronIcon()
             scheduleSafeChevronReset(
                 delay: 0.15,
-                consumeBudget: true,
+                manual: false,
                 requireClippedOrLeftOfDivider: true,
                 openSecondBarAfter: false
             )
@@ -648,7 +677,6 @@ final class ControlItemManager {
                 level: "WARN"
             )
             divider?.length = Self.expandedLength
-            isCollapsed = false
             invalidateAutoRehide()
             updateChevronIcon()
             return
@@ -789,9 +817,9 @@ final class ControlItemManager {
     /// If the divider is hidden behind the primary MacBook notch, automatically
     /// brings it into a visible notch-safe slot so it can be ⌘-dragged.
     @objc private func revealDivider() {
-        guard !pauseReasons.contains(.revealDivider), !pauseReasons.contains(.resetting) else { return }
+        guard !state.pauseReasons.contains(.revealDivider), !state.pauseReasons.contains(.resetting) else { return }
         let wasCollapsed = isCollapsed
-        pauseReasons.insert(.revealDivider)
+        state.pauseReasons.insert(.revealDivider)
         invalidateAutoRehide()
         setCollapsed(false, scheduleTimer: false)
 
@@ -825,7 +853,7 @@ final class ControlItemManager {
 
     private func presentRevealDividerAlert(showRescuedNote: Bool) {
         RunLoop.main.perform(inModes: [.common]) { [weak self] in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 let alert = NSAlert()
                 alert.messageText = "Rearrange your menu bar icons"
@@ -856,9 +884,9 @@ final class ControlItemManager {
 
                 self.divider?.length = Self.expandedLength
                 self.configureDivider(highlighted: false)
-                self.pauseReasons.remove(.revealDivider)
+                self.state.pauseReasons.remove(.revealDivider)
                 if self.isCollapsed {
-                    self.applyCollapsed()
+                    self.applyCollapsed(userInitiated: false)
                 }
                 self.scheduleAutoRehide()
             }

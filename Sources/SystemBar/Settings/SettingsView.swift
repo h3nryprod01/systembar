@@ -231,7 +231,7 @@ struct SettingsView: View {
                     Slider(value: $model.autoRehideSeconds, in: 0...60, step: 5)
                         .labelsHidden()
                         .frame(maxWidth: .infinity)
-                    Text("Re-hides revealed icons after idle time (0 = stay open). Pauses while hovering, searching, or rearranging the divider.")
+                    Text("Re-hides revealed icons after idle time (0 = stay open). Pauses while another app's menu or popover is open, the pointer is on the menu bar, Second Bar is open, or rearranging the divider.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -299,15 +299,15 @@ struct SettingsView: View {
                 permissionRow(
                     title: "Accessibility",
                     granted: model.hasAccessibility,
-                    grantedText: "Clicking icons inside Second Bar works.",
-                    deniedText: "Required only to click icons from the Second Bar.",
+                    grantedText: "Clicking icons inside Second Bar and resolving app names on macOS 26 work.",
+                    deniedText: "Used to click icons from Second Bar and resolve third-party app names on single-display macOS 26.",
                     action: { MenuBarActivator.requestAccessibility() }
                 )
                 permissionRow(
                     title: "Screen Recording",
                     granted: model.hasScreenRecording,
                     grantedText: "Second Bar shows live menu bar captures.",
-                    deniedText: "Optional. On macOS 26, Second Bar needs it to show app names and icons.",
+                    deniedText: "Optional. Enables live menu bar captures in Second Bar and Apple system-item names on macOS 26.",
                     action: { ScreenRecordingPermission.request() }
                 )
 
@@ -323,7 +323,7 @@ struct SettingsView: View {
             }
 
             Section("Privacy Note") {
-                Text("SystemBar runs entirely locally on your Mac with zero network telemetry. Screen Recording is used to snapshot status-item icons while Second Bar is open, and to read status-item names there and when checking SystemBar's own position near the notch. Logs stay on this Mac and record clicks as window IDs and screen coordinates only, never app names.")
+                Text("SystemBar runs entirely locally on your Mac with zero background network requests or telemetry. Accessibility is used to click items from Second Bar (including direct activation of notch-trapped items) and to resolve third-party app names via AXExtrasMenuBar on macOS 26. Screen Recording is strictly opt-in for live icon captures while Second Bar is open, and for reading status-item window names there and when checking SystemBar's own position near the notch. Diagnostic logs stay on this Mac and record clicks as window IDs and screen coordinates only, never app names.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }

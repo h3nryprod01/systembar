@@ -216,30 +216,6 @@ enum MenuBarGeometry {
     }
 }
 
-/// Pure decision table for `ControlItemManager.applyCollapsed()` so the reset
-/// and left-of-divider guard state machine can be unit-tested exhaustively.
-enum CollapseGuardDecision: Equatable, Sendable {
-    case deferUntilResetCompletes
-    case collapse
-    case rescueAndKeepRequestedCollapse
-    case abortAndStayExpanded
-
-    static func evaluate(
-        isResetting: Bool,
-        chevronExists: Bool,
-        chevronLeftOfDivider: Bool,
-        canAutoRescue: Bool
-    ) -> CollapseGuardDecision {
-        if isResetting || !chevronExists {
-            return .deferUntilResetCompletes
-        }
-        if !chevronLeftOfDivider {
-            return .collapse
-        }
-        return canAutoRescue ? .rescueAndKeepRequestedCollapse : .abortAndStayExpanded
-    }
-}
-
 /// Describes where SystemBar's chevron sits relative to a notched display.
 enum NotchClearance: Equatable, Sendable {
     case noNotch

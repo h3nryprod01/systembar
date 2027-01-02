@@ -16,6 +16,7 @@ final class SecondBarPanel {
     private var panel: FloatingSecondBarPanel?
     private var dismissMonitor: Any?
     private var keyMonitor: Any?
+    private var screenObserver: NSObjectProtocol?
     private var autoHideTimer: Timer?
     private var presentationToken: UInt64 = 0
     private var isPresenting = false
@@ -24,6 +25,7 @@ final class SecondBarPanel {
     /// Badges recorded before revealing the bar; lives until `hide()`.
     private var preRevealPlacements = PlacementSnapshot()
     private var preferencesRefresh: Task<Void, Never>?
+    private var activeWorkTask: Task<Void, Never>?
 
     private let state = SecondBarState()
     private let controlWindows: () -> ControlItemWindows
@@ -65,21 +67,21 @@ final class SecondBarPanel {
         isPresenting = true
         presentationToken &+= 1
         let token = presentationToken
-        Task { await show(anchor: screen, token: token) }
+        activeWorkTask?.cancel()
+        activeWorkTask = Task { await show(anchor: screen, token: token) }
     }
 
     private func show(anchor screen: NSScreen?, token: UInt64) async {
-        guard token == presentationToken else { return }
+        guard token == presentationToken, !Task.isCancelled else { return }
 
         let screens = NSScreen.screens
         let displayScreen = screen ?? screens.first ?? NSScreen.main
 
         // Snapshot placements on EVERY display BEFORE revealing so hidden/notched
         // badges reflect the real collapsed state for the whole session, even
-        // after switching displays or toggling system items. Skip AX IPC here
-        // since the snapshot only needs window IDs and placements.
+        // after switching displays or toggling system items.
         preRevealPlacements = PlacementSnapshot(
-            MenuBarScanner.scan(resolveAXOwners: false, controls: controlWindows())
+            MenuBarScanner.scan(useCachedAXOwners: false, controls: controlWindows())
         )
 
         // Pick the screen with the most resolved app names (ties prefer a
@@ -98,9 +100,9 @@ final class SecondBarPanel {
         state.notchClearance = MenuBarScanner.chevronNotchClearance(controls: controlWindows())
         state.isLoading = true
 
-        // Show panel IMMEDIATELY without blocking on AX IPC or SCK capture,
-        // then run one AX + live capture pass right after the panel appears.
-        state.items = scan(on: initialScreen, resolveAXOwners: false)
+        // Show panel IMMEDIATELY using cached AX owners (0ms IPC), then run
+        // background AX enrichment + live capture right after the panel appears.
+        state.items = scan(on: initialScreen, useCachedAXOwners: true)
         state.images = [:]
         state.stripBackedIDs = []
         state.clampSelection()
@@ -108,10 +110,10 @@ final class SecondBarPanel {
 
         revealAndStay()
         try? await Task.sleep(nanoseconds: 220_000_000)
-        guard token == presentationToken else { return }
+        guard token == presentationToken, !Task.isCancelled else { return }
 
-        let fresh = await scanAndCapture(screen: initialScreen)
-        guard token == presentationToken else { return }
+        let fresh = await scanAndCapture(screen: initialScreen, token: token)
+        guard token == presentationToken, !Task.isCancelled else { return }
 
         state.items = fresh.items
         state.images = fresh.images
@@ -180,6 +182,7 @@ final class SecondBarPanel {
         isPresenting = false
         installDismissMonitor()
         installKeyMonitor()
+        installScreenObserver()
         updateAutoHideTimer()
     }
 
@@ -190,6 +193,8 @@ final class SecondBarPanel {
         let wasActive = panel != nil || isPresenting
         isPresenting = false
         isHovering = false
+        activeWorkTask?.cancel()
+        activeWorkTask = nil
         preferencesRefresh?.cancel()
         preRevealPlacements = PlacementSnapshot()
         hidePanelOnly()
@@ -222,8 +227,8 @@ final class SecondBarPanel {
         guard screens.count > 1 else { return screens.first }
         let controls = controlWindows()
         return screens.max { a, b in
-            let aItems = MenuBarScanner.scan(on: a, resolveAXOwners: false, controls: controls)
-            let bItems = MenuBarScanner.scan(on: b, resolveAXOwners: false, controls: controls)
+            let aItems = MenuBarScanner.scan(on: a, useCachedAXOwners: false, controls: controls)
+            let bItems = MenuBarScanner.scan(on: b, useCachedAXOwners: false, controls: controls)
             let aNamed = aItems.filter {
                 $0.bundleIdentifier != nil && $0.displayName != "System Item" && $0.displayName != "Menu Bar Item"
             }.count
@@ -237,6 +242,13 @@ final class SecondBarPanel {
         }
     }
 
+    private static func displayID(of screen: NSScreen?) -> CGDirectDisplayID? {
+        guard let num = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            return nil
+        }
+        return CGDirectDisplayID(num.uint32Value)
+    }
+
     private func refreshScreenOptions(for selected: NSScreen?) {
         let screens = NSScreen.screens
         state.screenOptions = screens.enumerated().map { idx, scr in
@@ -247,7 +259,8 @@ final class SecondBarPanel {
             }
             return scr.localizedName
         }
-        if let selected, let idx = screens.firstIndex(of: selected) {
+        let selectedID = Self.displayID(of: selected)
+        if let selectedID, let idx = screens.firstIndex(where: { Self.displayID(of: $0) == selectedID }) {
             state.selectedScreenIndex = idx
         } else {
             state.selectedScreenIndex = 0
@@ -267,33 +280,52 @@ final class SecondBarPanel {
         guard isVisible else { return }
         presentationToken &+= 1
         let token = presentationToken
+        activeWorkTask?.cancel()
         state.isLoading = true
         state.hasScreenRecording = ScreenRecordingPermission.isGranted
 
-        let fresh = await scanAndCapture(screen: currentAnchor ?? NSScreen.screens.first)
-        guard token == presentationToken else { return }
-        state.items = fresh.items
-        state.images = fresh.images
-        state.stripBackedIDs = fresh.stripBackedIDs
-        state.isLoading = false
-        state.clampSelection()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let target = self.currentAnchor ?? NSScreen.screens.first
+            let fresh = await self.scanAndCapture(screen: target, token: token)
+            guard token == self.presentationToken, !Task.isCancelled else { return }
+            self.state.items = fresh.items
+            self.state.images = fresh.images
+            self.state.stripBackedIDs = fresh.stripBackedIDs
+            self.state.isLoading = false
+            self.state.clampSelection()
+        }
+        activeWorkTask = task
+        await task.value
     }
 
     /// Live scan of `screen`, badged with the pre-reveal placements so revealing
     /// the bar never flips Hidden items to Visible or In Notch.
-    private func scan(on screen: NSScreen?, resolveAXOwners: Bool = true) -> [MenuBarItem] {
+    private func scan(on screen: NSScreen?, useCachedAXOwners: Bool = true) -> [MenuBarItem] {
         preRevealPlacements.badging(MenuBarScanner.scan(
             on: screen,
             includeSystemItems: Preferences.shared.showSystemItemsInSecondBar,
-            resolveAXOwners: resolveAXOwners,
+            useCachedAXOwners: useCachedAXOwners,
             controls: controlWindows()
         ))
     }
 
     private func scanAndCapture(
-        screen: NSScreen?
+        screen: NSScreen?,
+        token: UInt64
     ) async -> (items: [MenuBarItem], images: [CGWindowID: NSImage], stripBackedIDs: Set<CGWindowID>) {
-        let items = scan(on: screen)
+        let initialItems = scan(on: screen, useCachedAXOwners: true)
+        let items = await MenuBarScanner.enrichWithAXOwners(
+            initialItems,
+            includeSystemItems: Preferences.shared.showSystemItemsInSecondBar
+        )
+        guard token == presentationToken, !Task.isCancelled else {
+            return (items, [:], [])
+        }
+        // Surface newly resolved AX names/app icons immediately while ScreenCaptureKit runs.
+        state.items = items
+        state.clampSelection()
+
         let capture = await MenuBarItemCapture.captureImages(for: items, targetScreenFrame: screen?.frame)
         return (items, capture.images, capture.stripBackedIDs)
     }
@@ -326,8 +358,45 @@ final class SecondBarPanel {
         autoHideTimer = nil
         removeDismissMonitor()
         removeKeyMonitor()
+        removeScreenObserver()
         panel?.orderOut(nil)
         panel = nil
+    }
+
+    private func installScreenObserver() {
+        removeScreenObserver()
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isVisible else { return }
+                let screens = NSScreen.screens
+                let currentID = Self.displayID(of: self.currentAnchor)
+                if let currentID,
+                   let matching = screens.first(where: { Self.displayID(of: $0) == currentID }) {
+                    self.currentAnchor = matching
+                } else {
+                    self.currentAnchor = self.preferredCatalogScreen(in: screens) ?? screens.first
+                }
+                self.refreshScreenOptions(for: self.currentAnchor)
+                if let panel = self.panel {
+                    panel.contentView?.layoutSubtreeIfNeeded()
+                    let size = panel.contentView?.fittingSize ?? panel.frame.size
+                    let clampScreen = self.panel?.screen ?? self.currentAnchor ?? screens.first
+                    self.position(panel, size: size, on: clampScreen)
+                }
+                await self.refreshCurrentScreen()
+            }
+        }
+    }
+
+    private func removeScreenObserver() {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
     }
 
     private func installDismissMonitor() {

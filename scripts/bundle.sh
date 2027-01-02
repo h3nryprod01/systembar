@@ -28,7 +28,7 @@ find_identity() {
 }
 
 IDENTITY="${SYSTEMBAR_IDENTITY:-}"
-SIGN_FLAGS=(--force --deep)
+SIGN_FLAGS=(--force)
 if [ "${SYSTEMBAR_RELEASE:-0}" = "1" ]; then
     SIGN_FLAGS+=(--options runtime --timestamp)
     [ -n "$IDENTITY" ] || IDENTITY="$(find_identity "Developer ID Application")"
@@ -61,13 +61,17 @@ cp "$ROOT/scripts/Info.plist" "$APP/Contents/Info.plist"
 if [ -f "$ROOT/assets/AppIcon.icns" ]; then
     cp "$ROOT/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 fi
+# Bundle GPLv3 license text inside Resources for distribution compliance.
+if [ -f "$ROOT/LICENSE" ]; then
+    cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
+fi
 
 if [ -n "$IDENTITY" ]; then
     echo "▸ Signing with \"$IDENTITY\"…"
     codesign "${SIGN_FLAGS[@]}" --sign "$IDENTITY" "$APP"
 else
     echo "▸ Ad-hoc signing (no stable identity found; permissions will reset each build)…"
-    codesign --force --deep --sign - "$APP"
+    codesign --force --sign - "$APP"
 fi
 
 echo "✓ Built $APP"

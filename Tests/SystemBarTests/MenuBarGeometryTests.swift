@@ -168,39 +168,6 @@ final class MenuBarGeometryTests: XCTestCase {
         ))
     }
 
-    func testCollapseGuardStateMachine() {
-        XCTAssertEqual(
-            CollapseGuardDecision.evaluate(
-                isResetting: true, chevronExists: true, chevronLeftOfDivider: false, canAutoRescue: true
-            ),
-            .deferUntilResetCompletes
-        )
-        XCTAssertEqual(
-            CollapseGuardDecision.evaluate(
-                isResetting: false, chevronExists: false, chevronLeftOfDivider: false, canAutoRescue: true
-            ),
-            .deferUntilResetCompletes
-        )
-        XCTAssertEqual(
-            CollapseGuardDecision.evaluate(
-                isResetting: false, chevronExists: true, chevronLeftOfDivider: true, canAutoRescue: true
-            ),
-            .rescueAndKeepRequestedCollapse
-        )
-        XCTAssertEqual(
-            CollapseGuardDecision.evaluate(
-                isResetting: false, chevronExists: true, chevronLeftOfDivider: true, canAutoRescue: false
-            ),
-            .abortAndStayExpanded
-        )
-        XCTAssertEqual(
-            CollapseGuardDecision.evaluate(
-                isResetting: false, chevronExists: true, chevronLeftOfDivider: false, canAutoRescue: false
-            ),
-            .collapse
-        )
-    }
-
     func testDividerBlockedByNotchAndSafeOffset() {
         let primary = notched()
         let screens = [primary]

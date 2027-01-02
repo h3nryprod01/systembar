@@ -14,7 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             screenRecording: CGPreflightScreenCaptureAccess(),
             accessibility: AXIsProcessTrusted(),
             hotkey: manager.hotkeyStatus.shortLogDescription,
-            notchSummary: manager.notchDiagnostics.shortLogDescription
+            notchSummary: "pending"
         )
     }
 
